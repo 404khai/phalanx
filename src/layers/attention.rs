@@ -748,7 +748,11 @@ fn attention_sdpa_cached(
                 if max_v.is_finite() {
                     let mut sum = 0.0f64;
                     for t in 0..max_key {
-                        let e = (f64::from(scores[t] - max_v)).exp();
+                        let e = if scores[t].is_finite() {
+                            (f64::from(scores[t] - max_v)).exp()
+                        } else {
+                            0.0
+                        };
                         weights[t] = e as f32;
                         sum += e;
                     }
@@ -1140,5 +1144,27 @@ mod tests {
             err,
             crate::PhalanxError::Cache(CacheError::HeadLayoutMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn cached_sdpa_skips_non_finite_scores_matching_full_sdpa() {
+        let mut cache = LayerKvCache::new(1, 1, 4, 2).unwrap();
+        let k = Tensor::from_vec(
+            vec![1.0, 0.0, f32::NAN, 0.0],
+            Shape::new([1, 1, 2, 2]).unwrap(),
+        )
+        .unwrap();
+        let v =
+            Tensor::from_vec(vec![3.0, 4.0, 5.0, 6.0], Shape::new([1, 1, 2, 2]).unwrap()).unwrap();
+        cache.append(&k, &v).unwrap();
+
+        let q = vec![1.0f32, 0.0];
+        let out = attention_sdpa_cached(&q, &cache, 1, 1, 1, 1, 2, 1.0);
+        assert!(
+            out.iter().all(|v| v.is_finite()),
+            "expected finite output, got {out:?}"
+        );
+        assert!((out[0] - 3.0).abs() < 1e-6);
+        assert!((out[1] - 4.0).abs() < 1e-6);
     }
 }
