@@ -80,8 +80,8 @@ impl LayerKvCache {
             max_seq_len,
             head_dim,
             seq_len: 0,
-            k_buf: vec![0.0; total_elems],
-            v_buf: vec![0.0; total_elems],
+            k_buf: try_alloc_zeroed(total_elems)?,
+            v_buf: try_alloc_zeroed(total_elems)?,
         })
     }
 
@@ -537,6 +537,19 @@ impl KvCache {
     }
 }
 
+fn try_alloc_zeroed(elems: usize) -> Result<Vec<f32>> {
+    let bytes = elems
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| CacheError::InvalidConfig {
+            reason: "KV cache byte size overflowed usize".into(),
+        })?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(elems)
+        .map_err(|_| CacheError::AllocationFailed { bytes })?;
+    buf.resize(elems, 0.0);
+    Ok(buf)
+}
+
 fn usize_from_u32(value: u32, name: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| {
         CacheError::InvalidConfig {
@@ -752,6 +765,16 @@ mod tests {
         assert!(matches!(
             err,
             PhalanxError::Cache(CacheError::InvalidConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn allocation_failure_returns_error_instead_of_aborting() {
+        // Requesting ~1 EiB of floats must fail fallibly rather than aborting.
+        let err = LayerKvCache::new(1, 1, 1 << 40, 1 << 18).unwrap_err();
+        assert!(matches!(
+            err,
+            PhalanxError::Cache(CacheError::AllocationFailed { .. })
         ));
     }
 }

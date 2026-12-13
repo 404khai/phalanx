@@ -15,6 +15,13 @@ pub enum CacheError {
         reason: String,
     },
 
+    /// Backing K/V buffer allocation failed (out of memory).
+    #[error("KV cache allocation failed for {bytes} bytes")]
+    AllocationFailed {
+        /// Requested buffer size in bytes.
+        bytes: usize,
+    },
+
     /// Requested transformer layer index is out of bounds.
     #[error("KV cache layer index {layer} out of range (num_layers = {num_layers})")]
     LayerOutOfRange {
