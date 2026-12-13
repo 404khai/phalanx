@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 12 KV Cache: [`cache::KvCache` / `cache::LayerKvCache`](src/cache/kv.rs) with
+  pre-allocated `(B, H_kv, T, d)` buffers, [`CacheError`](src/cache/error.rs),
+  [`Attention::forward_cached`](src/layers/attention.rs) for prefill and incremental
+  decode with `RoPE`, validator binary [`validate_kv_cache`](src/bin/validate_kv_cache.rs),
+  and docs in [`docs/kv-cache.md`](docs/kv-cache.md).
 - Phase 11 Attention: [`layers::Attention`](src/layers/attention.rs) with causal GQA/MHA,
   optional [`Rope`](src/layers/rope.rs) on Q/K, GGUF `attn_q/k/v/output` helpers, and
   docs in [`docs/attention.md`](docs/attention.md).

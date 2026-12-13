@@ -17,6 +17,7 @@
 
 use thiserror::Error;
 
+use crate::cache::CacheError;
 use crate::gguf::GgufError;
 use crate::layers::LayersError;
 use crate::model::ModelError;
@@ -64,6 +65,10 @@ pub enum PhalanxError {
     /// Decoder layer load / forward failure.
     #[error(transparent)]
     Layers(#[from] LayersError),
+
+    /// KV cache allocation, indexing, or capacity failure.
+    #[error(transparent)]
+    Cache(#[from] CacheError),
 
     /// Unexpected internal invariant violation.
     ///
