@@ -139,12 +139,7 @@ fn run() -> Result<()> {
     let y_full = attn
         .forward(&x_in, rope.as_ref(), 0)
         .context("reference full attention forward")?;
-    let self_parity_max_err = y_cached
-        .as_slice()
-        .iter()
-        .zip(y_full.as_slice())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let self_parity_max_err = compute_max_abs_err(y_cached.as_slice(), y_full.as_slice())?;
 
     write_f32_bin(&dir.join("y_out.bin"), y_cached.as_slice())?;
 
@@ -217,6 +212,24 @@ fn read_tensor(path: &Path, shape: &[usize]) -> Result<Tensor> {
     Ok(Tensor::from_vec(data, Shape::new(shape.to_vec())?)?)
 }
 
+fn compute_max_abs_err(cached: &[f32], full: &[f32]) -> Result<f32> {
+    if cached.len() != full.len() {
+        bail!(
+            "output length mismatch: cached={} vs full={}",
+            cached.len(),
+            full.len()
+        );
+    }
+    let mut max_err = 0.0f32;
+    for (idx, (&a, &b)) in cached.iter().zip(full).enumerate() {
+        if !a.is_finite() || !b.is_finite() {
+            bail!("non-finite attention output at index {idx}: cached={a}, full={b}");
+        }
+        max_err = max_err.max((a - b).abs());
+    }
+    Ok(max_err)
+}
+
 fn write_f32_bin(path: &Path, data: &[f32]) -> Result<()> {
     let mut bytes = Vec::with_capacity(data.len() * 4);
     for &v in data {
@@ -224,4 +237,21 @@ fn write_f32_bin(path: &Path, data: &[f32]) -> Result<()> {
     }
     fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_max_abs_err;
+
+    #[test]
+    fn rejects_nan_instead_of_reporting_zero_error() {
+        let err = compute_max_abs_err(&[1.0, f32::NAN], &[1.0, 2.0]).unwrap_err();
+        assert!(err.to_string().contains("non-finite"));
+    }
+
+    #[test]
+    fn computes_max_abs_diff_for_finite_slices() {
+        let err = compute_max_abs_err(&[1.0, 2.5], &[1.0, 2.0]).unwrap();
+        assert!((err - 0.5).abs() < 1e-6);
+    }
 }
