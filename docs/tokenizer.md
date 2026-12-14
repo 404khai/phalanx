@@ -27,18 +27,30 @@ Spec: <https://github.com/ggml-org/ggml/blob/master/docs/gguf.md>
 ## Decode rules
 
 1. Optionally skip special + control ids (default on).
-2. Expand `<0xNN>` byte pieces to raw bytes.
-3. Replace SentencePiece `▁` (U+2581) with ASCII space.
-4. UTF-8-decode the concatenated bytes.
+2. GPT-2 pieces use the inverse byte alphabet; SentencePiece pieces expand
+   `<0xNN>` and replace `▁` (U+2581) with ASCII space.
+3. UTF-8-decode the concatenated bytes; invalid sequences fail.
 
 ## Encode rules (Phase 4)
 
-- **With merges** (typical `gpt2`): iterative BPE using merge rank order.
+- **GPT-2 byte alphabet**: UTF-8 bytes map to GPT-2's reversible Unicode
+  alphabet, then ordered merges apply to the entire sequence. This matches
+  Odyssey, but does not implement GPT-2's regex pre-tokenizer.
+- **With merges** (other families): iterative BPE using merge rank order.
 - **Without merges** (typical `llama`): greedy longest-match after mapping
   spaces to `▁`, with `<0xXX>` byte fallback when present.
 
+The greedy encoder omits its dummy prefix when the initial character needs byte
+fallback. If a vocabulary instead matches an initial `▁word` piece, decoding
+still emits its leading space: without extra state a dummy prefix is
+indistinguishable from a real leading space.
+
 This is an educational reference path — golden parity tests against llama.cpp
 can tighten edge cases once real checkpoints are exercised (Phase 5+).
+
+Odyssey artifacts can also be loaded with `Tokenizer::from_odyssey_dir`. Odyssey
+normalization settings are applied on encode; `encode_with_normalization`
+can disable them. A present `odyssey.spec.version` must be `1.0.0`.
 
 ## API sketch
 

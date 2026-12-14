@@ -8,6 +8,12 @@ use thiserror::Error;
 /// Errors from loading a vocabulary or encoding / decoding text.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum TokenizerError {
+    /// Invalid tokenizer artifact or unsupported feature.
+    #[error("invalid tokenizer artifact: {reason}")]
+    InvalidArtifact {
+        /// Description of the failure.
+        reason: String,
+    },
     /// Required GGUF metadata key is missing.
     #[error("missing tokenizer metadata key '{key}'")]
     MissingKey {

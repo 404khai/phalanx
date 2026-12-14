@@ -11,9 +11,10 @@
 use tracing::debug;
 
 use super::decode::{DecodeOptions, piece_to_bytes};
-use super::encode::{MergeRule, encode_bpe, encode_greedy};
+use super::encode::{MergeRule, char_to_byte, encode_bpe, encode_greedy};
 use super::error::TokenizerError;
 use super::keys;
+use super::odyssey::Normalization;
 use super::special::SpecialTokens;
 use super::vocab::{TokenType, Vocabulary};
 use crate::errors::Result;
@@ -88,6 +89,7 @@ pub struct Tokenizer {
     special: SpecialTokens,
     merges: Vec<MergeRule>,
     added_tokens: Vec<String>,
+    normalization: Option<Normalization>,
 }
 
 impl Tokenizer {
@@ -97,8 +99,10 @@ impl Tokenizer {
     ///
     /// Returns [`TokenizerError`] when required keys are missing or malformed.
     pub fn from_gguf(file: &GgufFile) -> Result<Self> {
+        file.validate_odyssey_version()?;
         let model_name = required_str(file, keys::MODEL)?;
         let model = TokenizerModel::parse(model_name);
+        let normalization = Normalization::from_gguf(file)?;
 
         let tokens = required_string_array(file, keys::TOKENS)?;
         let scores = optional_f32_array(file, keys::SCORES, tokens.len())?;
@@ -135,6 +139,24 @@ impl Tokenizer {
             special,
             merges,
             added_tokens,
+            normalization,
+        })
+    }
+
+    /// Load an Odyssey byte-level BPE tokenizer directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing or malformed artifacts.
+    pub fn from_odyssey_dir(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let (vocab, special, merges, normalization) = super::odyssey::load(path.as_ref())?;
+        Ok(Self {
+            model: TokenizerModel::Gpt2,
+            vocab,
+            special,
+            merges,
+            added_tokens: Vec::new(),
+            normalization: Some(normalization),
         })
     }
 
@@ -152,6 +174,7 @@ impl Tokenizer {
             special,
             merges,
             added_tokens: Vec::new(),
+            normalization: None,
         }
     }
 
@@ -191,11 +214,70 @@ impl Tokenizer {
     ///
     /// Returns [`TokenizerError::EncodeFailure`] when a span cannot be mapped.
     pub fn encode(&self, text: &str, options: EncodeOptions) -> Result<Vec<u32>> {
-        let mut ids = if !self.merges.is_empty() && self.model.prefers_bpe() {
-            encode_bpe(&self.vocab, &self.merges, text)?
-        } else if !self.merges.is_empty() {
-            // Some Llama exports still ship merges; prefer BPE when present.
-            encode_bpe(&self.vocab, &self.merges, text)?
+        self.encode_with_normalization(text, options, true)
+    }
+
+    /// Encode with optional Odyssey text normalization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::EncodeFailure`] when a span cannot be mapped.
+    pub fn encode_with_normalization(
+        &self,
+        text: &str,
+        options: EncodeOptions,
+        normalize: bool,
+    ) -> Result<Vec<u32>> {
+        let normalized = self
+            .normalization
+            .as_ref()
+            .filter(|_| normalize)
+            .map(|n| n.apply(text));
+        let text = normalized.as_deref().unwrap_or(text);
+        let mut ids = if self.normalization.is_some() {
+            let specials: Vec<_> = self
+                .vocab
+                .tokens()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, piece)| {
+                    let id = u32::try_from(index).ok()?;
+                    matches!(
+                        self.vocab.token_type(id),
+                        TokenType::Control | TokenType::Unknown
+                    )
+                    .then_some((piece.as_str(), id))
+                    .filter(|(piece, _)| !piece.is_empty())
+                })
+                .collect();
+            let mut ids = Vec::new();
+            let mut remaining = text;
+            loop {
+                let next = specials
+                    .iter()
+                    .filter_map(|&(piece, id)| remaining.find(piece).map(|pos| (pos, piece, id)))
+                    .min_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.len().cmp(&a.1.len())));
+                let Some((pos, piece, id)) = next else {
+                    ids.extend(encode_bpe(&self.vocab, &self.merges, remaining, true)?);
+                    break;
+                };
+                ids.extend(encode_bpe(
+                    &self.vocab,
+                    &self.merges,
+                    &remaining[..pos],
+                    true,
+                )?);
+                ids.push(id);
+                remaining = &remaining[pos + piece.len()..];
+            }
+            ids
+        } else if self.model == TokenizerModel::Gpt2 || !self.merges.is_empty() {
+            encode_bpe(
+                &self.vocab,
+                &self.merges,
+                text,
+                self.model == TokenizerModel::Gpt2,
+            )?
         } else {
             encode_greedy(&self.vocab, text)?
         };
@@ -237,7 +319,22 @@ impl Tokenizer {
                 continue;
             }
             let piece = self.vocab.piece(id)?;
-            bytes.extend_from_slice(&piece_to_bytes(piece));
+            if self.model == TokenizerModel::Gpt2
+                && !self.special.contains(id)
+                && !token_type.is_skippable_on_decode()
+            {
+                for ch in piece.chars() {
+                    bytes.push(char_to_byte(ch).ok_or_else(|| {
+                        TokenizerError::InvalidArtifact {
+                            reason: format!("invalid byte alphabet character {ch:?}"),
+                        }
+                    })?);
+                }
+            } else if self.model == TokenizerModel::Gpt2 {
+                bytes.extend_from_slice(piece.as_bytes());
+            } else {
+                bytes.extend_from_slice(&piece_to_bytes(piece));
+            }
         }
 
         String::from_utf8(bytes).map_err(|err| {
@@ -546,5 +643,114 @@ mod tests {
             err,
             crate::PhalanxError::Tokenizer(TokenizerError::MissingKey { key: keys::TOKENS })
         ));
+    }
+
+    #[test]
+    fn greedy_fallback_encodes_all_utf8_bytes() {
+        let vocab = Vocabulary::new(
+            [
+                "▁", "<0xF0>", "<0x9F>", "<0x92>", "<0xA1>", "<0xC3>", "<0xA9>", "<0xE6>",
+                "<0xBC>", "<0xA2>",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            None,
+            None,
+        )
+        .unwrap();
+        let tok = Tokenizer::from_parts(
+            TokenizerModel::Llama,
+            vocab,
+            SpecialTokens::default(),
+            vec![],
+        );
+        let ids = tok
+            .encode(
+                "💡",
+                EncodeOptions {
+                    add_bos: false,
+                    add_eos: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(ids, [1, 2, 3, 4]);
+        assert_eq!(tok.decode(&ids).unwrap(), "💡");
+        for text in ["é", "漢", "💡", " é", " 漢", " 💡", "é漢💡"] {
+            let ids = tok
+                .encode(
+                    text,
+                    EncodeOptions {
+                        add_bos: false,
+                        add_eos: false,
+                    },
+                )
+                .unwrap();
+            assert_eq!(tok.decode(&ids).unwrap(), text);
+        }
+        assert!(tok.decode(&[1]).is_err());
+    }
+
+    #[test]
+    fn odyssey_gguf_bytes_and_normalization() {
+        let tokens: Vec<String> = (0..=u8::MAX)
+            .map(|b| super::super::encode::byte_to_char(b).to_string())
+            .chain(["Ġa".to_owned()])
+            .collect();
+        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let bytes = GgufBuilder::new()
+            .meta_string(keys::MODEL, "gpt2")
+            .meta_string("odyssey.spec.version", "1.0.0")
+            .meta_string("odyssey.tokenizer.byte_encoding", "gpt2")
+            .meta_array_string(keys::TOKENS, &refs)
+            .meta_array_string(keys::MERGES, &["Ġ a"])
+            .build();
+        let tok = Tokenizer::from_gguf(&GgufFile::from_bytes(&bytes).unwrap()).unwrap();
+        let opts = EncodeOptions {
+            add_bos: false,
+            add_eos: false,
+        };
+        let ids = tok.encode("  Ａ  a\n\n\n💡 ", opts).unwrap();
+        assert_eq!(ids, [65, 256, 10, 10, 240, 159, 146, 161]);
+        assert_eq!(tok.decode(&ids).unwrap(), "A a\n\n💡");
+        let raw = tok.encode_with_normalization(" é ", opts, false).unwrap();
+        assert_eq!(tok.decode(&raw).unwrap(), " é ");
+    }
+
+    #[test]
+    fn odyssey_gguf_encodes_inline_specials_longest_first() {
+        let tokens: Vec<String> = ["<user>", "<user>long", "<unk>"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain((0..=u8::MAX).map(|b| super::super::encode::byte_to_char(b).to_string()))
+            .collect();
+        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let mut types = vec![3, 3, 2];
+        types.extend(vec![1; 256]);
+        let bytes = GgufBuilder::new()
+            .meta_string(keys::MODEL, "gpt2")
+            .meta_string("odyssey.tokenizer.byte_encoding", "gpt2")
+            .meta_array_string(keys::TOKENS, &refs)
+            .meta_array_i32(keys::TOKEN_TYPE, &types)
+            .build();
+        let tok = Tokenizer::from_gguf(&GgufFile::from_bytes(&bytes).unwrap()).unwrap();
+        let opts = EncodeOptions {
+            add_bos: false,
+            add_eos: false,
+        };
+        assert_eq!(
+            tok.encode_with_normalization("a<user>long<user>💡", opts, false)
+                .unwrap(),
+            [100, 1, 0, 243, 162, 149, 164]
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_odyssey_version() {
+        let bytes = GgufBuilder::new()
+            .meta_string("odyssey.spec.version", "2.0.0")
+            .build();
+        let file = GgufFile::from_bytes(&bytes).unwrap();
+        assert!(file.validate_odyssey_version().is_err());
     }
 }

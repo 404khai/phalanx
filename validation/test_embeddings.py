@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""Shared suite: Embedding parity (placeholder).
-
-Both sides have embedding layers, but a dedicated ``validate_embeddings``
-binary/script pair is not wired yet. This entry exists so the suite layout
-is complete; enable once the I/O contract lands.
-"""
+"""Shared suite: embedding Odyssey ↔ Phalanx numerical parity."""
 
 from __future__ import annotations
 
-from _common import stub_message
+import sys
+
+from _common import run_odyssey_validator
 
 
 def main() -> int:
-    return stub_message("Embedding")
+    return run_odyssey_validator("validate_embeddings.py", sys.argv[1:])
 
 
 if __name__ == "__main__":
