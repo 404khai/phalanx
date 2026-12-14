@@ -35,11 +35,14 @@ pub use errors::{PhalanxError, Result};
 pub use gguf::{GgmlType, GgufError, GgufFile, GgufHeader, MetadataValue, TensorInfo};
 pub use layers::{
     Attention, EmbeddingTable, LayersError, OUTPUT_NORM_WEIGHT, RmsNorm, Rope, SwiGlu,
-    TOKEN_EMBD_WEIGHT, attn_k_weight_name, attn_norm_weight_name, attn_output_weight_name,
-    attn_q_weight_name, attn_v_weight_name, ffn_down_weight_name, ffn_gate_weight_name,
-    ffn_norm_weight_name, ffn_up_weight_name,
+    TOKEN_EMBD_WEIGHT, TransformerBlock, attn_k_weight_name, attn_norm_weight_name,
+    attn_output_weight_name, attn_q_weight_name, attn_v_weight_name, ffn_down_weight_name,
+    ffn_gate_weight_name, ffn_norm_weight_name, ffn_up_weight_name,
 };
-pub use model::{Architecture, AttentionConfig, ModelConfig, ModelError, RopeConfig, RopeScaling};
+pub use model::{
+    Architecture, AttentionConfig, LlamaModel, ModelConfig, ModelError, OUTPUT_WEIGHT, RopeConfig,
+    RopeScaling,
+};
 pub use tensor::{DType, Shape, Tensor, TensorError};
 pub use tokenizer::{
     DecodeOptions, EncodeOptions, SpecialTokens, Tokenizer, TokenizerError, TokenizerModel,

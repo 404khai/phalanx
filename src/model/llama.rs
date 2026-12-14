@@ -1,0 +1,144 @@
+//! Weight-bound Llama decoder.
+
+use crate::cache::CacheError;
+use crate::layers::{
+    EmbeddingTable, LayersError, OUTPUT_NORM_WEIGHT, RmsNorm, Rope, TransformerBlock, load_matrix,
+};
+use crate::weights::WeightsError;
+use crate::{KvCache, ModelConfig, PhalanxError, Result, Tensor, WeightSet};
+
+/// GGUF language-model head name; omitted for tied embeddings.
+pub const OUTPUT_WEIGHT: &str = "output.weight";
+
+/// Decoder-only Llama model producing unnormalized vocabulary logits.
+#[derive(Debug)]
+pub struct LlamaModel {
+    config: ModelConfig,
+    embeddings: EmbeddingTable,
+    blocks: Vec<TransformerBlock>,
+    output_norm: RmsNorm,
+    output: Tensor,
+    rope: Rope,
+}
+
+impl LlamaModel {
+    /// Parse the model configuration and bind all weights.
+    ///
+    /// # Errors
+    /// Returns configuration, weight, or unsupported `RoPE` errors.
+    pub fn from_weights(weights: &WeightSet) -> Result<Self> {
+        let config = ModelConfig::from_gguf(weights.gguf())?;
+        let embeddings = EmbeddingTable::from_weights(weights, &config)?;
+        let output = match weights.tensor(OUTPUT_WEIGHT) {
+            Ok(_) => load_matrix(
+                weights,
+                OUTPUT_WEIGHT,
+                embeddings.vocab_size(),
+                embeddings.embedding_length(),
+            )?,
+            Err(PhalanxError::Weights(WeightsError::TensorNotFound { .. })) => {
+                embeddings.weight().clone()
+            }
+            Err(err) => return Err(err),
+        };
+        let blocks = (0..config.block_count)
+            .map(|i| TransformerBlock::from_weights(weights, i as usize, &config))
+            .collect::<Result<Vec<_>>>()?;
+        let output_norm = RmsNorm::from_weights(weights, OUTPUT_NORM_WEIGHT, &config)?;
+        let rope = Rope::from_config(&config)?;
+        Ok(Self {
+            config,
+            embeddings,
+            blocks,
+            output_norm,
+            output,
+            rope,
+        })
+    }
+
+    /// Model hyperparameters.
+    #[must_use]
+    pub const fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    fn embed(&self, tokens: &[u32], batch: usize, seq: usize) -> Result<Tensor> {
+        if batch == 0 || seq == 0 || batch.checked_mul(seq) != Some(tokens.len()) {
+            return Err(LayersError::InvalidActivationShape {
+                op: "llama",
+                reason: format!(
+                    "expected nonempty [batch, seq] matching {} token IDs, got [{batch}, {seq}]",
+                    tokens.len()
+                ),
+            }
+            .into());
+        }
+        self.embeddings.forward(tokens)?.into_shape([
+            batch,
+            seq,
+            self.embeddings.embedding_length(),
+        ])
+    }
+
+    fn logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        let shape = hidden.shape().as_slice();
+        let normalized = self.output_norm.forward(hidden)?;
+        normalized
+            .reshape([shape[0] * shape[1], shape[2]])?
+            .matmul(&self.output.transpose()?)?
+            .into_shape([shape[0], shape[1], self.embeddings.vocab_size()])
+    }
+
+    /// Compute `[batch, seq, vocab]` logits for row-major token IDs.
+    ///
+    /// # Errors
+    /// Returns an error for invalid tokens, shape, context length, or layer execution.
+    pub fn forward(&self, tokens: &[u32], batch: usize, seq: usize) -> Result<Tensor> {
+        let mut hidden = self.embed(tokens, batch, seq)?;
+        for block in &self.blocks {
+            hidden = block.forward(&hidden, Some(&self.rope), 0)?;
+        }
+        self.logits(&hidden)
+    }
+
+    /// Compute logits for new row-major tokens, advancing all cache layers.
+    ///
+    /// # Errors
+    /// Returns an error on invalid input or cache; cache lengths are restored on failure.
+    pub fn forward_cached(
+        &self,
+        tokens: &[u32],
+        batch: usize,
+        seq: usize,
+        cache: &mut KvCache,
+    ) -> Result<Tensor> {
+        let mut hidden = self.embed(tokens, batch, seq)?;
+        let old_len = cache.seq_len();
+        if cache.num_layers() != self.blocks.len() {
+            return Err(CacheError::InvalidConfig {
+                reason: "cache layer count differs from model".into(),
+            }
+            .into());
+        }
+        for i in 0..self.blocks.len() {
+            let layer = cache.layer(i)?;
+            if layer.seq_len() != old_len {
+                return Err(CacheError::InvalidConfig {
+                    reason: "cache layers have different sequence lengths".into(),
+                }
+                .into());
+            }
+            layer.check_capacity(seq)?;
+        }
+        let result = (|| {
+            for (i, block) in self.blocks.iter().enumerate() {
+                hidden = block.forward_cached(&hidden, Some(&self.rope), cache.layer_mut(i)?)?;
+            }
+            self.logits(&hidden)
+        })();
+        if result.is_err() {
+            cache.truncate(old_len)?;
+        }
+        result
+    }
+}

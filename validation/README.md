@@ -30,6 +30,13 @@ validation/
 
 ## Contract
 
+`validate_block <work_dir>` implements Odyssey's `scripts/validate_block.py`
+manifest and binary files. `validate_decoder <work_dir>` reads `manifest.json`
+with `model` (GGUF path, relative to the work directory or absolute), `tokens`
+(flat row-major u32 IDs), `batch`, `seq`, and optional `cached` (default false).
+It writes little-endian f32 logits to `logits.bin` in `[batch, seq, vocab]`
+order. Its cached mode performs one prefill into a fresh cache.
+
 Each live validator:
 
 1. Generates **deterministic** random inputs (fixed seed).
