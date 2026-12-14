@@ -337,6 +337,7 @@ fn load_rope_scaling(file: &GgufFile, arch: &str) -> Result<Option<RopeScaling>>
 
     match (scaling_type, factor) {
         (None, None) => Ok(None),
+        (Some(scaling_type), _) if scaling_type == "none" => Ok(None),
         (Some(scaling_type), factor) => Ok(Some(RopeScaling {
             scaling_type,
             factor,
@@ -583,6 +584,15 @@ mod tests {
             err,
             crate::PhalanxError::Model(ModelError::InvalidConfig { .. })
         ));
+    }
+
+    #[test]
+    fn explicit_none_rope_scaling_is_unscaled() {
+        let bytes = llama_fixture()
+            .meta_string(&keyed("llama", keys::ROPE_SCALING_TYPE), "none")
+            .build();
+        let file = GgufFile::from_bytes(&bytes).unwrap();
+        assert_eq!(ModelConfig::from_gguf(&file).unwrap().rope.scaling, None);
     }
 
     #[test]

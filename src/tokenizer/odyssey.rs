@@ -334,6 +334,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(special_ids, [1, 199, 173, 2]);
+        let literal_ids = tok
+            .encode_with_special_tokens(
+                "<bos>",
+                EncodeOptions {
+                    add_bos: false,
+                    add_eos: false,
+                },
+                true,
+                false,
+            )
+            .unwrap();
+        assert_ne!(literal_ids, [1]);
+        assert_eq!(tok.decode(&literal_ids).unwrap(), "<bos>");
         std::fs::write(
             dir.join("metadata.json"),
             r#"{"format":"odyssey-bpe","version":2}"#,

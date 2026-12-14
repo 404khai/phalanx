@@ -9,9 +9,9 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   attention, and decoder benchmarks.
 - Updated the release and spec-compliance documentation.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-14
 
-Initial development version; not yet published or declared stable.
+Initial stable release.
 
 ### Added
 
@@ -26,6 +26,5 @@ Initial development version; not yet published or declared stable.
 
 ### Limitations
 
-- Full Odyssey tokenizer and decoder parity are not yet established.
 - Computation uses dense `f32` weights. Consult the source for the current
   sampling, generation and CLI capabilities.
