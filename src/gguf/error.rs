@@ -45,6 +45,13 @@ pub enum GgufError {
         limit: u64,
     },
 
+    /// Multiple tensor directory entries have the same name.
+    #[error("duplicate GGUF tensor name '{name}'")]
+    DuplicateTensorName {
+        /// Repeated tensor name.
+        name: String,
+    },
+
     /// Metadata or tensor field failed a format rule.
     #[error("invalid GGUF {context}: {reason}")]
     Invalid {

@@ -16,6 +16,7 @@
 //!
 //! Reference: [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md).
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -45,6 +46,18 @@ pub struct GgufHeader {
 }
 
 /// Parsed GGUF container **without** weight payloads.
+///
+/// ```
+/// use phalanx::GgufFile;
+///
+/// let mut bytes = b"GGUF".to_vec();
+/// bytes.extend_from_slice(&3u32.to_le_bytes());
+/// bytes.extend_from_slice(&0u64.to_le_bytes());
+/// bytes.extend_from_slice(&0u64.to_le_bytes());
+/// let file = GgufFile::from_bytes(&bytes)?;
+/// assert!(file.tensors.is_empty());
+/// # Ok::<(), phalanx::PhalanxError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct GgufFile {
     /// Magic-validated header counts / version.
@@ -137,16 +150,27 @@ impl GgufFile {
             metadata_kv_count,
         };
 
-        let mut metadata = Vec::with_capacity(usize::try_from(metadata_kv_count).unwrap_or(0));
+        let mut metadata =
+            Vec::with_capacity(usize::try_from(metadata_kv_count.min(1024)).unwrap_or(0));
         for _ in 0..metadata_kv_count {
             metadata.push(read_metadata_entry(&mut reader)?);
         }
 
         let alignment = resolve_alignment(&metadata)?;
 
-        let mut tensors = Vec::with_capacity(usize::try_from(tensor_count).unwrap_or(0));
+        let mut tensors = Vec::with_capacity(usize::try_from(tensor_count.min(1024)).unwrap_or(0));
         for _ in 0..tensor_count {
             tensors.push(read_tensor_info(&mut reader, alignment)?);
+        }
+
+        let mut names = HashSet::new();
+        for tensor in &tensors {
+            if !names.insert(tensor.name.as_str()) {
+                return Err(GgufError::DuplicateTensorName {
+                    name: tensor.name.clone(),
+                }
+                .into());
+            }
         }
 
         let data_offset = align_offset(reader.position(), alignment);
@@ -610,6 +634,41 @@ mod tests {
             err,
             crate::PhalanxError::Gguf(GgufError::InvalidMagic { .. })
         ));
+    }
+
+    #[test]
+    fn rejects_duplicate_tensor_names() {
+        let tensor = TensorInfo {
+            name: "w".into(),
+            dimensions: vec![1],
+            ggml_type: GgmlType::F32,
+            offset: 0,
+        };
+        let bytes = GgufBuilder::new()
+            .tensor(tensor.clone())
+            .tensor(tensor)
+            .build();
+        assert!(matches!(
+            GgufFile::from_bytes(&bytes),
+            Err(crate::PhalanxError::Gguf(GgufError::DuplicateTensorName { name })) if name == "w"
+        ));
+    }
+
+    #[test]
+    fn large_declared_counts_reject_truncated_input() {
+        for (tensor_count, metadata_count) in [
+            (limits::MAX_TENSOR_COUNT, 0),
+            (0, limits::MAX_METADATA_COUNT),
+        ] {
+            let mut bytes = b"GGUF".to_vec();
+            bytes.extend_from_slice(&3u32.to_le_bytes());
+            bytes.extend_from_slice(&tensor_count.to_le_bytes());
+            bytes.extend_from_slice(&metadata_count.to_le_bytes());
+            assert!(matches!(
+                GgufFile::from_bytes(&bytes),
+                Err(crate::PhalanxError::Gguf(GgufError::UnexpectedEof { .. }))
+            ));
+        }
     }
 
     #[test]

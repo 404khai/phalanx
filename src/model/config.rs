@@ -48,10 +48,13 @@ impl AttentionConfig {
     }
 
     /// Number of query heads that share one KV head (`head_count / head_count_kv`).
+    /// Returns zero when `head_count_kv` is zero (an invalid configuration).
     #[must_use]
     pub const fn gqa_groups(self) -> u32 {
-        // Validated at construction: head_count_kv divides head_count.
-        self.head_count / self.head_count_kv
+        match self.head_count.checked_div(self.head_count_kv) {
+            Some(groups) => groups,
+            None => 0,
+        }
     }
 }
 
@@ -75,7 +78,24 @@ pub struct RopeConfig {
     pub scaling: Option<RopeScaling>,
 }
 
-/// Validated decoder-only transformer configuration.
+/// Decoder-only transformer configuration.
+///
+/// Fields are public; call [`ModelConfig::validate`] after modifying them.
+///
+/// ```
+/// use phalanx::{Architecture, AttentionConfig, ModelConfig, RopeConfig};
+///
+/// let config = ModelConfig::from_parts(ModelConfig {
+///     architecture: Architecture::Llama, name: None, vocab_size: None,
+///     context_length: 16, embedding_length: 8, feed_forward_length: 16,
+///     block_count: 1,
+///     attention: AttentionConfig { head_count: 2, head_count_kv: 1, key_length: 4, value_length: 4 },
+///     rope: RopeConfig { dimension_count: 4, freq_base: 10_000.0, scaling: None },
+///     rms_norm_eps: 1e-5,
+/// })?;
+/// assert_eq!(config.attention.gqa_groups(), 2);
+/// # Ok::<(), phalanx::PhalanxError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelConfig {
     /// Architecture family.
@@ -183,7 +203,7 @@ impl ModelConfig {
         Ok(config)
     }
 
-    /// Construct a config from already-validated parts (unit tests / non-GGUF).
+    /// Construct and validate a config from parts (unit tests / non-GGUF).
     ///
     /// # Errors
     ///
@@ -211,7 +231,12 @@ impl ModelConfig {
         self.attention.head_count_kv * self.attention.key_length
     }
 
-    fn validate(&self) -> Result<()> {
+    /// Validate the configuration, including after public fields are modified.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ModelError::InvalidConfig`] when a structural check fails.
+    pub fn validate(&self) -> Result<()> {
         if self.block_count == 0 {
             return Err(ModelError::invalid("block_count must be > 0").into());
         }
@@ -232,6 +257,9 @@ impl ModelConfig {
         }
         if self.attention.key_length == 0 || self.attention.value_length == 0 {
             return Err(ModelError::invalid("attention key/value length must be > 0").into());
+        }
+        if self.attention.key_length != self.attention.value_length {
+            return Err(ModelError::invalid("attention key_length must equal value_length").into());
         }
         if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
             return Err(ModelError::invalid(
@@ -465,6 +493,25 @@ mod tests {
         assert_eq!(cfg.attention.gqa_groups(), 4);
         assert_eq!(cfg.kv_dim(), 8 * 128);
         assert!((cfg.rope.freq_base - DEFAULT_ROPE_FREQ_BASE).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn mutated_configs_reject_invalid_kv_layout() {
+        let bytes = llama_fixture().build();
+        let file = GgufFile::from_bytes(&bytes).unwrap();
+        let mut config = ModelConfig::from_gguf(&file).unwrap();
+        config.attention.head_count_kv = 0;
+        assert_eq!(config.attention.gqa_groups(), 0);
+        assert!(matches!(
+            config.validate(),
+            Err(crate::PhalanxError::Model(ModelError::InvalidConfig { .. }))
+        ));
+        config.attention.head_count_kv = 1;
+        config.attention.value_length -= 1;
+        assert!(matches!(
+            ModelConfig::from_parts(config),
+            Err(crate::PhalanxError::Model(ModelError::InvalidConfig { .. }))
+        ));
     }
 
     #[test]

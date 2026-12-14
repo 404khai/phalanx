@@ -31,6 +31,14 @@ use crate::tensor::{Shape, Tensor};
 ///
 /// Logical shape is `[batch_size, num_kv_heads, seq_len, head_dim]`, backed by
 /// pre-allocated `[batch_size, num_kv_heads, max_seq_len, head_dim]` buffers.
+///
+/// ```
+/// use phalanx::LayerKvCache;
+///
+/// let cache = LayerKvCache::new(1, 2, 16, 4)?;
+/// assert_eq!(cache.num_kv_heads(), 2);
+/// # Ok::<(), phalanx::PhalanxError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerKvCache {
     batch_size: usize,
