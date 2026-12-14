@@ -63,6 +63,10 @@ required-features = ["cli"]
 name = "validate_swiglu"
 required-features = ["cli"]
 
+[[bin]]
+name = "validate_tokenizer"
+required-features = ["cli"]
+
 [lints.rust]
 # `deny` (not `forbid`) so a reviewed module can opt in with `#[allow(unsafe_code)]`.
 # Phase 5: only `weights::storage` may use `unsafe`, for `memmap2` mapping.

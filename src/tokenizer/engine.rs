@@ -228,13 +228,28 @@ impl Tokenizer {
         options: EncodeOptions,
         normalize: bool,
     ) -> Result<Vec<u32>> {
+        self.encode_with_special_tokens(text, options, normalize, true)
+    }
+
+    /// Encode with explicit normalization and inline special-token handling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenizerError::EncodeFailure`] when a span cannot be mapped.
+    pub fn encode_with_special_tokens(
+        &self,
+        text: &str,
+        options: EncodeOptions,
+        normalize: bool,
+        allow_special_tokens: bool,
+    ) -> Result<Vec<u32>> {
         let normalized = self
             .normalization
             .as_ref()
             .filter(|_| normalize)
             .map(|n| n.apply(text));
         let text = normalized.as_deref().unwrap_or(text);
-        let mut ids = if self.normalization.is_some() {
+        let mut ids = if self.normalization.is_some() && allow_special_tokens {
             let specials: Vec<_> = self
                 .vocab
                 .tokens()
