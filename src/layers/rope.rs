@@ -38,6 +38,16 @@ use crate::model::{ModelConfig, RopeConfig};
 use crate::tensor::{Shape, Tensor};
 
 /// Precomputed rotary embedding tables and apply kernel.
+///
+/// ```
+/// use phalanx::{Rope, RopeConfig, Tensor};
+///
+/// let config = RopeConfig { dimension_count: 4, freq_base: 10_000.0, scaling: None };
+/// let rope = Rope::from_rope_config(&config, 4, 8)?;
+/// let input = Tensor::ones([1, 4])?;
+/// assert_eq!(rope.forward(&input, 0)?.as_slice(), input.as_slice());
+/// # Ok::<(), phalanx::PhalanxError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rope {
     /// Features rotated per head (`rope.dimension_count`, even).
@@ -90,7 +100,7 @@ impl Rope {
     ///
     /// # Errors
     ///
-    /// Returns [`LayersError`] on invalid dims / empty cache.
+    /// Returns [`LayersError`] on invalid dims, empty cache, or allocation failure.
     pub fn from_rope_config(
         rope: &RopeConfig,
         head_dim: usize,
@@ -145,18 +155,31 @@ impl Rope {
 
         let scale = linear_scale(rope)?;
         let n_pairs = rotary_dim / 2;
-        let mut cos = vec![0.0; max_position.saturating_mul(n_pairs)];
-        let mut sin = vec![0.0; max_position.saturating_mul(n_pairs)];
+        let cache_len = max_position
+            .checked_mul(n_pairs)
+            .ok_or(LayersError::RopeCacheSizeOverflow)?;
+        let mut cos = Vec::new();
+        let mut sin = Vec::new();
+        let mut inv_freq = Vec::new();
+        for (table, elements) in [
+            (&mut cos, cache_len),
+            (&mut sin, cache_len),
+            (&mut inv_freq, n_pairs),
+        ] {
+            table
+                .try_reserve_exact(elements)
+                .map_err(|_| LayersError::RopeCacheAllocationFailed { elements })?;
+        }
+        cos.resize(cache_len, 0.0);
+        sin.resize(cache_len, 0.0);
 
         // inv_freq[i] = freq_base ^ (-2i / rotary_dim)
         // Rotary dims are tiny (≪ 2^24), so f32 exponents are exact here.
         #[allow(clippy::cast_precision_loss)]
-        let inv_freq: Vec<f32> = (0..n_pairs)
-            .map(|i| {
-                let exponent = (2 * i) as f32 / rotary_dim as f32;
-                rope.freq_base.powf(-exponent)
-            })
-            .collect();
+        inv_freq.extend((0..n_pairs).map(|i| {
+            let exponent = (2 * i) as f32 / rotary_dim as f32;
+            rope.freq_base.powf(-exponent)
+        }));
 
         for pos in 0..max_position {
             // Linear scale: angles use m' = m / scale (scale ≥ 1 stretches context).
@@ -391,6 +414,31 @@ mod tests {
         for (a, b) in x.as_slice().iter().zip(y.as_slice()) {
             assert!((a - b).abs() < 1e-5, "{a} vs {b}");
         }
+    }
+
+    #[test]
+    fn rejects_cache_size_overflow_and_allocation_failure() {
+        let config = RopeConfig {
+            dimension_count: 4,
+            freq_base: 10_000.0,
+            scaling: None,
+        };
+        assert!(matches!(
+            Rope::from_rope_config(&config, 4, usize::MAX),
+            Err(crate::PhalanxError::Layers(
+                LayersError::RopeCacheSizeOverflow
+            ))
+        ));
+        let config = RopeConfig {
+            dimension_count: 2,
+            ..config
+        };
+        assert!(matches!(
+            Rope::from_rope_config(&config, 2, usize::MAX),
+            Err(crate::PhalanxError::Layers(
+                LayersError::RopeCacheAllocationFailed { .. }
+            ))
+        ));
     }
 
     #[test]

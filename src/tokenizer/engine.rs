@@ -20,6 +20,13 @@ use crate::errors::Result;
 use crate::gguf::{GgufFile, MetadataValue};
 
 /// Tokenizer family declared by `tokenizer.ggml.model`.
+///
+/// ```
+/// use phalanx::TokenizerModel;
+///
+/// assert!(TokenizerModel::parse("gpt2").prefers_bpe());
+/// assert_eq!(TokenizerModel::parse("unknown"), TokenizerModel::Unknown);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenizerModel {
     /// Llama-style `SentencePiece` pieces + scores.

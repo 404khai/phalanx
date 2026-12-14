@@ -51,6 +51,17 @@ pub enum LayersError {
         reason: String,
     },
 
+    /// The requested `RoPE` table length cannot be represented.
+    #[error("RoPE cache size overflow")]
+    RopeCacheSizeOverflow,
+
+    /// Memory for a `RoPE` table could not be reserved.
+    #[error("failed to reserve {elements} RoPE cache elements")]
+    RopeCacheAllocationFailed {
+        /// Number of elements requested for the table.
+        elements: usize,
+    },
+
     /// Absolute position exceeds the precomputed `RoPE` cache.
     #[error("RoPE position {position} exceeds cache length {max_position}")]
     RopePositionOutOfRange {

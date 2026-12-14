@@ -22,6 +22,14 @@ use crate::errors::Result;
 /// Contiguity is an intentional invariant: kernels can iterate `as_slice()`
 /// without stride math. Non-contiguous views (as-strided KV cache windows)
 /// will be a separate type when Phase 12 needs them.
+///
+/// ```
+/// use phalanx::{Shape, Tensor};
+///
+/// let tensor = Tensor::from_vec(vec![1.0, 2.0], Shape::new([1, 2])?)?;
+/// assert_eq!(tensor.get(&[0, 1])?, 2.0);
+/// # Ok::<(), phalanx::PhalanxError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tensor {
     data: Vec<f32>,
