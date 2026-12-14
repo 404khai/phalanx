@@ -1,20 +1,17 @@
 # Compatibility with Odyssey
 
-**Phalanx Runtime** is the reference inference engine for the **Odyssey** model family.
+**Phalanx Runtime** is an educational reference inference runtime developed
+alongside the **Odyssey** model family.
 
 Normative contract: [`odyssey/spec/`](../../odyssey/spec/README.md) **v1.0.0**.
 
 ---
 
-## Support Declaration
-
-```text
-supported_odyssey_spec_versions = ["1.0.0"]
-```
+## Target Specification
 
 | Odyssey Spec | Phalanx | Notes |
 | --- | --- | --- |
-| `1.0.0` | Supported (partial layer coverage) | See [spec-compliance.md](spec-compliance.md) |
+| `1.0.0` | Partial implementation | See [spec-compliance.md](spec-compliance.md); full compatibility has not been established. |
 
 ---
 
@@ -28,13 +25,11 @@ supported_odyssey_spec_versions = ["1.0.0"]
 
 ---
 
-## Version Skew Policy
+## Version Skew
 
-| Situation | Action |
-| --- | --- |
-| Model Spec major > runtime support | Refuse load |
-| Model Spec major < runtime (deprecated) | Compat mode or refuse per release notes |
-| Minor additive features unknown | Ignore only if Spec marks them optional; else refuse |
+When `odyssey.spec.version` metadata is present, model configuration and
+tokenizer loading accept only `1.0.0`. Metadata is optional, and accepting a
+version does not establish full model compatibility.
 
 ---
 
