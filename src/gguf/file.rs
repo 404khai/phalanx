@@ -73,6 +73,24 @@ pub struct GgufFile {
 }
 
 impl GgufFile {
+    /// Check an optional Odyssey specification version before loading a model.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed or unsupported versions.
+    pub fn validate_odyssey_version(&self) -> Result<()> {
+        if let Some(value) = self.get("odyssey.spec.version") {
+            if value.as_str() != Some("1.0.0") {
+                return Err(GgufError::Invalid {
+                    context: "odyssey.spec.version",
+                    reason: format!("unsupported or malformed version {value:?}; supported: 1.0.0"),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     /// Parse a GGUF file from a filesystem path.
     ///
     /// Only the header, metadata, and tensor infos are consumed; the weight

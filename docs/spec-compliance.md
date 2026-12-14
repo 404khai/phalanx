@@ -14,7 +14,7 @@ This matrix is the roadmap to full Odyssey compatibility. It does **not** author
 | --- | --- | --- | --- |
 | Architecture metadata load | ✓ Partial | `model::ModelConfig` | Llama GGUF keys; Odyssey KV not yet required |
 | Tensor shape invariants | ✓ Partial | `ModelConfig::validate` | Head/GQA/RoPE checks |
-| Tokenizer API parity | ✗ | `tokenizer::Tokenizer` | GGUF path only; no `odyssey-bpe` dir loader yet |
+| Tokenizer API parity | ✓ Partial | `tokenizer::Tokenizer` | GGUF and `odyssey-bpe` directory loaders; save and inspect not implemented |
 | Weight naming (GGUF map) | ✓ Partial | `token_embd` + norm γ names | Embedding + RMSNorm γ bound |
 | Embedding gather | ✓ | `layers::EmbeddingTable` | Matches Spec `(V,D)` logical table |
 | RoPE | ✓ | `layers::Rope` | θ, partial rotary, linear scaling; **validated vs Odyssey** |
@@ -26,7 +26,7 @@ This matrix is the roadmap to full Odyssey compatibility. It does **not** author
 | KV cache | ✓ Partial | `cache::KvCache` | Pre-allocated `(B, H_kv, T, d)` + `Attention::forward_cached`; self-parity verified, Odyssey `validate_kv_cache.py` pending |
 | Sampling | ✗ | — | Phase 14 |
 | Full decoder forward | ✓ | `LlamaModel` | Full/cached self-parity tested; Odyssey comparison pending |
-| Spec version negotiation | ✗ | — | Read `odyssey.spec.version` KV |
+| Spec version negotiation | ✓ Partial | `GgufFile::validate_odyssey_version` | Optional metadata checked when loading model config or tokenizer; only `1.0.0` accepted |
 | Numeric parity tests vs Odyssey | ✓ Partial | `validate_rope` / `validate_rmsnorm` | Shared suite: `../validation/` |
 
 Legend: ✓ done · ✗ not done · Partial = present but not full Spec surface.

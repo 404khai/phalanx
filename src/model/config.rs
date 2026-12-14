@@ -128,6 +128,7 @@ impl ModelConfig {
     /// Returns [`ModelError`] when architecture is missing/unsupported, required
     /// keys are absent, types are wrong, or structural invariants fail.
     pub fn from_gguf(file: &GgufFile) -> Result<Self> {
+        file.validate_odyssey_version()?;
         let arch_name = file.architecture().ok_or(ModelError::MissingArchitecture)?;
         let architecture =
             Architecture::parse(arch_name).ok_or_else(|| ModelError::UnsupportedArchitecture {

@@ -51,7 +51,24 @@ impl MergeRule {
 /// Spaces become the `SentencePiece` marker `▁`, and a leading `▁` is prepended
 /// so the first word matches pieces like `▁Hello` (SP word-start convention).
 pub(super) fn encode_greedy(vocab: &Vocabulary, text: &str) -> Result<Vec<u32>> {
-    let prepared = prepare_sentencepiece_text(text);
+    let mut prepared = prepare_sentencepiece_text(text);
+    if text.chars().next().is_some_and(|first| {
+        first != ' '
+            && vocab.id(&first.to_string()).is_none()
+            && first
+                .to_string()
+                .as_bytes()
+                .iter()
+                .all(|byte| vocab.id(&format!("<0x{byte:02X}>")).is_some())
+            && !prepared
+                .char_indices()
+                .skip(2)
+                .map(|(end, _)| &prepared[..end])
+                .chain(std::iter::once(prepared.as_str()))
+                .any(|piece| vocab.id(piece).is_some())
+    }) {
+        prepared.remove(0);
+    }
     let chars: Vec<char> = prepared.chars().collect();
     let mut ids = Vec::new();
     let mut i = 0usize;
@@ -72,11 +89,13 @@ pub(super) fn encode_greedy(vocab: &Vocabulary, text: &str) -> Result<Vec<u32>> 
             let ch = chars[i];
             let mut buf = [0u8; 4];
             let encoded = ch.encode_utf8(&mut buf);
-            if let Some(id) = (encoded.len() == 1)
-                .then(|| vocab.id(&format!("<0x{:02X}>", encoded.as_bytes()[0])))
-                .flatten()
-            {
-                ids.push(id);
+            let byte_ids: Option<Vec<_>> = encoded
+                .as_bytes()
+                .iter()
+                .map(|byte| vocab.id(&format!("<0x{byte:02X}>")))
+                .collect();
+            if let Some(byte_ids) = byte_ids {
+                ids.extend(byte_ids);
                 i += 1;
                 continue;
             }
@@ -108,7 +127,12 @@ fn prepare_sentencepiece_text(text: &str) -> String {
 }
 
 /// GPT-2 style BPE using ordered merge rules from `tokenizer.ggml.merges`.
-pub(super) fn encode_bpe(vocab: &Vocabulary, merges: &[MergeRule], text: &str) -> Result<Vec<u32>> {
+pub(super) fn encode_bpe(
+    vocab: &Vocabulary,
+    merges: &[MergeRule],
+    text: &str,
+    byte_level: bool,
+) -> Result<Vec<u32>> {
     if text.is_empty() {
         return Ok(Vec::new());
     }
@@ -120,7 +144,13 @@ pub(super) fn encode_bpe(vocab: &Vocabulary, merges: &[MergeRule], text: &str) -
     }
 
     // Start from individual characters (GGUF gpt2 tokens are usually unicode chars / merges).
-    let mut symbols: Vec<String> = text.chars().map(|ch| ch.to_string()).collect();
+    let mut symbols: Vec<String> = if byte_level {
+        text.bytes()
+            .map(|byte| byte_to_char(byte).to_string())
+            .collect()
+    } else {
+        text.chars().map(|ch| ch.to_string()).collect()
+    };
 
     loop {
         let mut best: Option<(usize, usize)> = None; // (rank, index)
@@ -154,6 +184,29 @@ pub(super) fn encode_bpe(vocab: &Vocabulary, merges: &[MergeRule], text: &str) -
         ids.push(id);
     }
     Ok(ids)
+}
+
+pub(super) fn byte_to_char(byte: u8) -> char {
+    let code = match byte {
+        0..=32 => 256 + u32::from(byte),
+        127..=160 => 289 + u32::from(byte - 127),
+        173 => 323,
+        _ => u32::from(byte),
+    };
+    char::from_u32(code).expect("valid scalar")
+}
+
+pub(super) fn char_to_byte(ch: char) -> Option<u8> {
+    use std::sync::OnceLock;
+    static REVERSE: OnceLock<HashMap<char, u8>> = OnceLock::new();
+    REVERSE
+        .get_or_init(|| {
+            (0..=u8::MAX)
+                .map(|byte| (byte_to_char(byte), byte))
+                .collect()
+        })
+        .get(&ch)
+        .copied()
 }
 
 #[cfg(test)]

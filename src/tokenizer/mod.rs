@@ -23,6 +23,7 @@ mod encode;
 mod engine;
 mod error;
 mod keys;
+mod odyssey;
 mod special;
 mod vocab;
 
