@@ -102,14 +102,14 @@ impl SwiGlu {
         let d = w_down.shape().as_slice();
         if g.len() != 2 || u.len() != 2 || d.len() != 2 {
             return Err(LayersError::InvalidWeightShape {
-                name: "ffn_gate.weight",
+                name: "ffn_gate.weight".into(),
                 reason: format!("expected rank-2 weights, got gate={g:?} up={u:?} down={d:?}"),
             }
             .into());
         }
         if g != u {
             return Err(LayersError::InvalidWeightShape {
-                name: "ffn_gate.weight",
+                name: "ffn_gate.weight".into(),
                 reason: format!("gate shape {g:?} != up shape {u:?}"),
             }
             .into());
@@ -118,14 +118,14 @@ impl SwiGlu {
         let hidden = g[1];
         if intermediate == 0 || hidden == 0 {
             return Err(LayersError::InvalidWeightShape {
-                name: "ffn_gate.weight",
+                name: "ffn_gate.weight".into(),
                 reason: "hidden and intermediate sizes must be > 0".into(),
             }
             .into());
         }
         if d[0] != hidden || d[1] != intermediate {
             return Err(LayersError::InvalidWeightShape {
-                name: "ffn_down.weight",
+                name: "ffn_down.weight".into(),
                 reason: format!("down expected [{hidden}, {intermediate}], got {d:?}"),
             }
             .into());
@@ -241,7 +241,7 @@ fn load_matrix(
             ..
         })) => {
             return Err(LayersError::InvalidWeightShape {
-                name: "ffn_gate.weight",
+                name: name.into(),
                 reason: format!("tensor '{name}' not found in weight set"),
             }
             .into());
@@ -252,7 +252,7 @@ fn load_matrix(
     let dims = squeeze_trailing_ones(&view.info.dimensions);
     if dims.len() != 2 {
         return Err(LayersError::InvalidWeightShape {
-            name: "ffn_gate.weight",
+            name: name.into(),
             reason: format!(
                 "expected rank-2 for '{name}', got {:?}",
                 view.info.dimensions
@@ -266,11 +266,11 @@ fn load_matrix(
     let ne0 = usize_dim(dims[0], name)?;
     let ne1 = usize_dim(dims[1], name)?;
     let rows = usize::try_from(expected_rows).map_err(|_| LayersError::ConfigMismatch {
-        name: "ffn_gate.weight",
+        name: name.into(),
         reason: format!("expected_rows {expected_rows} does not fit usize"),
     })?;
     let cols = usize::try_from(expected_cols).map_err(|_| LayersError::ConfigMismatch {
-        name: "ffn_gate.weight",
+        name: name.into(),
         reason: format!("expected_cols {expected_cols} does not fit usize"),
     })?;
 
@@ -280,11 +280,10 @@ fn load_matrix(
         return view.to_f32_tensor()?.into_shape([rows, cols]);
     }
     if ne0 == rows && ne1 == cols {
-        // Already logical (out, in).
-        return view.to_f32_tensor()?.into_shape([rows, cols]);
+        return view.to_f32_tensor()?.into_shape([cols, rows])?.transpose();
     }
     Err(LayersError::ConfigMismatch {
-        name: "ffn_gate.weight",
+        name: name.into(),
         reason: format!("'{name}' dims {dims:?} incompatible with expected [{rows}, {cols}]"),
     }
     .into())
@@ -301,7 +300,7 @@ fn squeeze_trailing_ones(dims: &[u64]) -> Vec<u64> {
 fn usize_dim(value: u64, name: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| {
         LayersError::InvalidWeightShape {
-            name: "ffn_gate.weight",
+            name: name.into(),
             reason: format!("{name}: dimension {value} does not fit usize"),
         }
         .into()
@@ -311,7 +310,80 @@ fn usize_dim(value: u64, name: &str) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layers::test_support;
     use crate::tensor::Shape;
+
+    #[test]
+    fn loading_reports_actual_ffn_weight_name() {
+        let names = [
+            "blk.3.ffn_gate.weight",
+            "blk.3.ffn_up.weight",
+            "blk.3.ffn_down.weight",
+        ];
+        for bad in 1..3 {
+            let dims: Vec<&[u64]> = (0..3)
+                .map(|i| {
+                    if i == bad {
+                        &[3, 3][..]
+                    } else if i == 2 {
+                        &[6, 4][..]
+                    } else {
+                        &[4, 6][..]
+                    }
+                })
+                .collect();
+            let zeros = [0.0; 24];
+            let tensors: Vec<_> = names
+                .iter()
+                .zip(&dims)
+                .map(|(&name, &shape)| {
+                    let count = usize::try_from(shape.iter().product::<u64>()).unwrap();
+                    (name, shape, &zeros[..count])
+                })
+                .collect();
+            let weights = test_support::weights(&tensors);
+            let err = SwiGlu::from_weights(&weights, 3, &test_support::config()).unwrap_err();
+            assert!(matches!(
+                err,
+                crate::PhalanxError::Layers(LayersError::ConfigMismatch { name, .. })
+                    if name == names[bad]
+            ));
+        }
+    }
+
+    #[test]
+    fn matrix_loading_handles_ggml_orientations() {
+        let name = "blk.3.ffn_up.weight";
+        for (dims, data) in [
+            (&[3, 2][..], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0][..]),
+            (&[2, 3][..], &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0][..]),
+            (&[2, 3, 1, 1][..], &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0][..]),
+        ] {
+            let weights = test_support::weights(&[(name, dims, data)]);
+            let matrix = load_matrix(&weights, name, 2, 3).unwrap();
+            assert_eq!(matrix.shape().as_slice(), &[2, 3]);
+            assert_eq!(matrix.as_slice(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        }
+        let weights = test_support::weights(&[(name, &[2, 2], &[1.0, 2.0, 3.0, 4.0])]);
+        assert_eq!(
+            load_matrix(&weights, name, 2, 2).unwrap().as_slice(),
+            &[1.0, 2.0, 3.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn matrix_loading_reports_missing_and_wrong_rank_names() {
+        let name = "blk.3.ffn_down.weight";
+        let weights = test_support::weights(&[(name, &[2, 2, 2], &[0.0; 8])]);
+        for target in [name, "blk.3.ffn_up.weight"] {
+            let err = load_matrix(&weights, target, 2, 4).unwrap_err();
+            assert!(matches!(
+                err,
+                crate::PhalanxError::Layers(LayersError::InvalidWeightShape { name, .. })
+                    if name == target
+            ));
+        }
+    }
 
     fn toy_weights(hidden: usize, intermediate: usize) -> (Tensor, Tensor, Tensor) {
         #[allow(clippy::cast_precision_loss)]

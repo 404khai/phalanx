@@ -8,7 +8,7 @@ license = "MIT"
 readme = "README.md"
 keywords = ["llm", "inference", "gguf", "transformer", "runtime"]
 categories = ["science", "parsing"]
-repository = "https://github.com/phalanx-runtime/phalanx"
+repository = "https://github.com/404khai/phalanx"
 
 [dependencies]
 anyhow = "1.0.104"

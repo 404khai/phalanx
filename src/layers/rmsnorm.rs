@@ -84,7 +84,7 @@ impl RmsNorm {
                     .into());
                 }
                 return Err(LayersError::InvalidWeightShape {
-                    name: OUTPUT_NORM_WEIGHT,
+                    name: OUTPUT_NORM_WEIGHT.into(),
                     reason: format!("tensor '{name}' not found in weight set"),
                 }
                 .into());
@@ -95,7 +95,7 @@ impl RmsNorm {
         let dims = squeeze_trailing_ones(&view.info.dimensions);
         if dims.len() != 1 {
             return Err(LayersError::InvalidWeightShape {
-                name: OUTPUT_NORM_WEIGHT,
+                name: OUTPUT_NORM_WEIGHT.into(),
                 reason: format!(
                     "expected rank-1 [hidden] for '{name}', got {:?}",
                     view.info.dimensions
@@ -107,7 +107,7 @@ impl RmsNorm {
         let hidden = usize_dim(dims[0], name)?;
         let expected =
             usize::try_from(config.embedding_length).map_err(|_| LayersError::ConfigMismatch {
-                name: OUTPUT_NORM_WEIGHT,
+                name: OUTPUT_NORM_WEIGHT.into(),
                 reason: format!(
                     "embedding_length {} does not fit usize",
                     config.embedding_length
@@ -115,7 +115,7 @@ impl RmsNorm {
             })?;
         if hidden != expected {
             return Err(LayersError::ConfigMismatch {
-                name: OUTPUT_NORM_WEIGHT,
+                name: OUTPUT_NORM_WEIGHT.into(),
                 reason: format!("γ length {hidden} != embedding_length {expected}"),
             }
             .into());
@@ -136,7 +136,7 @@ impl RmsNorm {
         let shape = weight.shape().as_slice();
         if shape.len() != 1 {
             return Err(LayersError::InvalidWeightShape {
-                name: OUTPUT_NORM_WEIGHT,
+                name: OUTPUT_NORM_WEIGHT.into(),
                 reason: format!("expected rank-1 [hidden], got {shape:?}"),
             }
             .into());
@@ -144,14 +144,14 @@ impl RmsNorm {
         let hidden_size = shape[0];
         if hidden_size == 0 {
             return Err(LayersError::InvalidWeightShape {
-                name: OUTPUT_NORM_WEIGHT,
+                name: OUTPUT_NORM_WEIGHT.into(),
                 reason: "hidden_size must be > 0".into(),
             }
             .into());
         }
         if !eps.is_finite() || eps <= 0.0 {
             return Err(LayersError::ConfigMismatch {
-                name: OUTPUT_NORM_WEIGHT,
+                name: OUTPUT_NORM_WEIGHT.into(),
                 reason: format!("rms_norm_eps must be finite and > 0, got {eps}"),
             }
             .into());
@@ -265,7 +265,7 @@ fn squeeze_trailing_ones(dims: &[u64]) -> Vec<u64> {
 fn usize_dim(value: u64, name: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| {
         LayersError::InvalidWeightShape {
-            name: OUTPUT_NORM_WEIGHT,
+            name: OUTPUT_NORM_WEIGHT.into(),
             reason: format!("{name}: dimension {value} does not fit usize"),
         }
         .into()

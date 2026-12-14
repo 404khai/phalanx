@@ -19,7 +19,7 @@ pub enum LayersError {
     #[error("invalid shape for weight '{name}': {reason}")]
     InvalidWeightShape {
         /// Tensor name.
-        name: &'static str,
+        name: String,
         /// Human-readable explanation.
         reason: String,
     },
@@ -28,7 +28,7 @@ pub enum LayersError {
     #[error("weight '{name}' does not match model config: {reason}")]
     ConfigMismatch {
         /// Tensor name.
-        name: &'static str,
+        name: String,
         /// Human-readable explanation.
         reason: String,
     },

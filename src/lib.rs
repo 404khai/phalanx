@@ -61,7 +61,7 @@ mod tests {
     #[test]
     fn version_is_semver_like() {
         // Keep the public constant honest: packaging mistakes should fail CI.
-        assert!(!VERSION.is_empty());
+        assert_ne!(VERSION, "");
         assert!(VERSION.contains('.'));
     }
 
