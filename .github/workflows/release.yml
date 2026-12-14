@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag, package version, and changelog
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
+          tag = os.environ["RELEASE_TAG"]
+          if tag != f"v{version}":
+              raise SystemExit(f"Tag {tag!r} does not match package version {version!r}")
+          headings = re.findall(
+              r"^## \[([^]]+)\] - (.+)$",
+              Path("CHANGELOG.md").read_text(),
+              re.MULTILINE,
+          )
+          if not headings or headings[0][0] != version:
+              raise SystemExit(f"Latest changelog release must be [{version}]")
+          try:
+              datetime.date.fromisoformat(headings[0][1])
+          except ValueError:
+              raise SystemExit("Latest changelog release must have an ISO date")
+          PY
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo package --locked --no-verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: target/package/*.crate
+          if-no-files-found: error
+
+  binaries:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            executable: phalanx
+          - os: macos-15
+            target: aarch64-apple-darwin
+            executable: phalanx
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            executable: phalanx.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo build --locked --release --bin phalanx --target ${{ matrix.target }}
+      - name: Archive binary
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          EXECUTABLE: ${{ matrix.executable }}
+        run: |
+          python - <<'PY'
+          import os
+          import tarfile
+          from pathlib import Path
+
+          name = f"phalanx-{os.environ['RELEASE_TAG']}-{os.environ['TARGET']}"
+          with tarfile.open(f"{name}.tar.gz", "w:gz") as archive:
+              for path in (Path("target") / os.environ["TARGET"] / "release" / os.environ["EXECUTABLE"], Path("README.md"), Path("LICENSE")):
+                  archive.add(path, arcname=f"{name}/{path.name}")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: phalanx-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [source, binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
