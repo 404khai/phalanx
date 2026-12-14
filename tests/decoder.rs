@@ -3,6 +3,7 @@
 use phalanx::{
     Attention, KvCache, LlamaModel, RmsNorm, Shape, SwiGlu, Tensor, TransformerBlock, WeightSet,
 };
+#[cfg(feature = "cli")]
 use std::{fs, path::PathBuf, process::Command};
 
 fn string(out: &mut Vec<u8>, value: &str) {
@@ -75,7 +76,7 @@ fn fixture_bytes(tied: bool, malformed_head: bool) -> Vec<u8> {
     let mut header = b"GGUF".to_vec();
     u32le(&mut header, 3);
     header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
-    header.extend_from_slice(&((metadata.len() + 2) as u64).to_le_bytes());
+    header.extend_from_slice(&((metadata.len() + 4) as u64).to_le_bytes());
     string(&mut header, "general.architecture");
     u32le(&mut header, 8);
     string(&mut header, "llama");
@@ -87,6 +88,16 @@ fn fixture_bytes(tied: bool, malformed_head: bool) -> Vec<u8> {
     string(&mut header, "llama.attention.layer_norm_rms_epsilon");
     u32le(&mut header, 6);
     header.extend_from_slice(&1e-5f32.to_le_bytes());
+    string(&mut header, "tokenizer.ggml.model");
+    u32le(&mut header, 8);
+    string(&mut header, "llama");
+    string(&mut header, "tokenizer.ggml.tokens");
+    u32le(&mut header, 9);
+    u32le(&mut header, 8);
+    header.extend_from_slice(&5u64.to_le_bytes());
+    for token in ["▁", "a", "b", "c", "d"] {
+        string(&mut header, token);
+    }
     let mut payload = Vec::new();
     for (name, dims, data) in tensors {
         align(&mut payload);
@@ -106,6 +117,175 @@ fn fixture_bytes(tied: bool, malformed_head: bool) -> Vec<u8> {
     header
 }
 
+#[test]
+fn generation_stream_stops_and_reports_context_overflow() {
+    use phalanx::{
+        GenerationConfig, GenerationError, GenerationSession, Sampler, SamplerConfig,
+        SpecialTokens, StopReason, Tokenizer, TokenizerModel, Vocabulary,
+    };
+    let weights = fixture(false, false);
+    let model = LlamaModel::from_weights(&weights).unwrap();
+    let tokenizer = Tokenizer::from_gguf(weights.gguf()).unwrap();
+    let sampler = || {
+        Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            ..SamplerConfig::default()
+        })
+        .unwrap()
+    };
+    let config = GenerationConfig {
+        max_new_tokens: 3,
+        ..GenerationConfig::default()
+    };
+    let mut session =
+        GenerationSession::new(&model, &tokenizer, sampler(), "a", config.clone()).unwrap();
+    let first = session.next_token().unwrap().unwrap();
+    assert_ne!(first.text, "");
+    let second = session.next_token().unwrap().unwrap();
+    let third = session.next_token().unwrap().unwrap();
+    assert_eq!(third.stop_reason, Some(StopReason::Limit));
+    assert!(session.next_token().unwrap().is_none());
+    let mut repeat =
+        GenerationSession::new(&model, &tokenizer, sampler(), "a", config.clone()).unwrap();
+    assert_eq!(repeat.next_token().unwrap().unwrap(), first);
+    assert_eq!(repeat.next_token().unwrap().unwrap(), second);
+
+    let mut stopped = GenerationSession::new(
+        &model,
+        &tokenizer,
+        sampler(),
+        "a",
+        GenerationConfig {
+            stop_tokens: vec![first.token],
+            ..config.clone()
+        },
+    )
+    .unwrap();
+    let step = stopped.next_token().unwrap().unwrap();
+    assert_eq!(step.stop_reason, Some(StopReason::Token(first.token)));
+    assert_eq!(step.text, "");
+    let mut text_stopped = GenerationSession::new(
+        &model,
+        &tokenizer,
+        sampler(),
+        "a",
+        GenerationConfig {
+            stop_strings: vec![format!("{}{}", first.text, second.text)],
+            ..config.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(text_stopped.next_token().unwrap().unwrap().text, "");
+    assert!(matches!(
+        text_stopped.next_token().unwrap().unwrap().stop_reason,
+        Some(StopReason::Text(_))
+    ));
+
+    let vocab = Vocabulary::new(
+        ["▁", "a", "b", "c", "d"]
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        None,
+        None,
+    )
+    .unwrap();
+    let eos_tokenizer = Tokenizer::from_parts(
+        TokenizerModel::Llama,
+        vocab,
+        SpecialTokens {
+            eos: Some(first.token),
+            ..SpecialTokens::default()
+        },
+        vec![],
+    );
+    let mut eos =
+        GenerationSession::new(&model, &eos_tokenizer, sampler(), "a", config.clone()).unwrap();
+    assert_eq!(
+        eos.next_token().unwrap().unwrap().stop_reason,
+        Some(StopReason::Eos)
+    );
+    assert!(matches!(
+        GenerationSession::new(&model, &tokenizer, sampler(), "aaaaaaaa", config.clone()),
+        Err(GenerationError::ContextOverflow { .. })
+    ));
+    let mut full =
+        GenerationSession::new(&model, &tokenizer, sampler(), "aaaaaaa", config).unwrap();
+    full.next_token().unwrap();
+    assert!(matches!(
+        full.next_token(),
+        Err(GenerationError::ContextOverflow { .. })
+    ));
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_inspect_and_generate_synthetic_model() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("generation-cli-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("model.gguf");
+    fs::write(&path, fixture_bytes(false, false)).unwrap();
+    let inspect = Command::new(env!("CARGO_BIN_EXE_phalanx"))
+        .arg("inspect")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(inspect.status.success());
+    let output = String::from_utf8(inspect.stdout).unwrap();
+    assert!(output.contains("Architecture: llama"));
+    assert!(output.contains("context_length: 8"));
+    assert!(output.contains("token_embd.weight | [4, 5]"));
+    assert!(output.contains("Tokenizer: llama, 5 tokens, 0 merges"));
+    assert!(output.contains("Tensor types:"));
+    assert!(!output.contains("tokenizer.ggml.tokens:"));
+    assert!(output.contains("Tensors (name | dimensions | type):"));
+    let help = Command::new(env!("CARGO_BIN_EXE_phalanx"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("inspect") && help.contains("generate"));
+    let generate = || {
+        Command::new(env!("CARGO_BIN_EXE_phalanx"))
+            .arg("generate")
+            .arg(&path)
+            .args(["--prompt", "a", "--max-tokens", "3", "--temperature", "0"])
+            .output()
+            .unwrap()
+    };
+    let first = generate();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(first.stdout.len(), 3);
+    let stats = String::from_utf8(first.stderr).unwrap();
+    assert!(stats.contains("Prefill:") && stats.contains("generation:"));
+    assert!(stats.contains("3 tokens") && stats.contains("tok/s"));
+    assert_eq!(first.stdout, generate().stdout);
+    let mut generic = b"GGUF".to_vec();
+    u32le(&mut generic, 3);
+    generic.extend_from_slice(&0u64.to_le_bytes());
+    generic.extend_from_slice(&0u64.to_le_bytes());
+    fs::write(&path, generic).unwrap();
+    let inspect_generic = Command::new(env!("CARGO_BIN_EXE_phalanx"))
+        .arg("inspect")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(inspect_generic.status.success());
+    assert!(
+        String::from_utf8(inspect_generic.stdout)
+            .unwrap()
+            .contains("Architecture: unknown")
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn close(a: &[f32], b: &[f32]) {
     assert_eq!(a.len(), b.len());
     for (x, y) in a.iter().zip(b) {
@@ -114,6 +294,7 @@ fn close(a: &[f32], b: &[f32]) {
 }
 
 #[test]
+#[cfg(feature = "cli")]
 fn validate_decoder_binary_emits_full_and_cached_logits() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")

@@ -2,7 +2,7 @@
 //!
 //! Library code returns [`PhalanxError`] so callers can match on failure
 //! kinds (I/O vs configuration vs tensor vs future GGUF/model errors). The
-//! CLI binary wraps these with [`anyhow`] for ergonomic context chaining at
+//! CLI binary wraps these with `anyhow` for ergonomic context chaining at
 //! the edge.
 //!
 //! # Design tradeoff
@@ -21,6 +21,7 @@ use crate::cache::CacheError;
 use crate::gguf::GgufError;
 use crate::layers::LayersError;
 use crate::model::ModelError;
+use crate::sampling::SamplingError;
 use crate::tensor::TensorError;
 use crate::tokenizer::TokenizerError;
 use crate::weights::WeightsError;
@@ -70,6 +71,10 @@ pub enum PhalanxError {
     #[error(transparent)]
     Cache(#[from] CacheError),
 
+    /// Invalid sampling configuration or logits.
+    #[error(transparent)]
+    Sampling(#[from] SamplingError),
+
     /// Unexpected internal invariant violation.
     ///
     /// Prefer typed variants for expected failure modes; use this only when
@@ -106,5 +111,14 @@ mod tests {
         let err: PhalanxError = io_err.into();
         assert!(matches!(err, PhalanxError::Io(_)));
         assert!(err.to_string().contains("gone"));
+    }
+
+    #[test]
+    fn sampling_error_is_matchable() {
+        let err: PhalanxError = SamplingError::NoCandidates.into();
+        assert!(matches!(
+            err,
+            PhalanxError::Sampling(SamplingError::NoCandidates)
+        ));
     }
 }

@@ -22,9 +22,11 @@
 
 pub mod cache;
 pub mod errors;
+pub mod generation;
 pub mod gguf;
 pub mod layers;
 pub mod model;
+pub mod sampling;
 pub mod tensor;
 pub mod tokenizer;
 pub mod utils;
@@ -32,6 +34,9 @@ pub mod weights;
 
 pub use cache::{CacheError, KvCache, LayerKvCache};
 pub use errors::{PhalanxError, Result};
+pub use generation::{
+    GenerationConfig, GenerationError, GenerationSession, GenerationStep, StopReason,
+};
 pub use gguf::{GgmlType, GgufError, GgufFile, GgufHeader, MetadataValue, TensorInfo};
 pub use layers::{
     Attention, EmbeddingTable, LayersError, OUTPUT_NORM_WEIGHT, RmsNorm, Rope, SwiGlu,
@@ -43,11 +48,13 @@ pub use model::{
     Architecture, AttentionConfig, LlamaModel, ModelConfig, ModelError, OUTPUT_WEIGHT, RopeConfig,
     RopeScaling,
 };
+pub use sampling::{Sampler, SamplerConfig, SamplingError};
 pub use tensor::{DType, Shape, Tensor, TensorError};
 pub use tokenizer::{
     DecodeOptions, EncodeOptions, SpecialTokens, Tokenizer, TokenizerError, TokenizerModel,
     Vocabulary,
 };
+#[cfg(feature = "cli")]
 pub use utils::{LogConfig, init_logging};
 pub use weights::{QuantMeta, WeightSet, WeightStorage, WeightTensor, WeightsError};
 
