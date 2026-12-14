@@ -2,6 +2,7 @@
 
 use half::f16;
 
+use super::dequant;
 use super::error::WeightsError;
 use super::quant::QuantMeta;
 use crate::errors::Result;
@@ -34,11 +35,8 @@ impl WeightTensor<'_> {
         self.info.ggml_type
     }
 
-    /// Materialize dense `f32` / `f16` weights into a runtime [`Tensor`].
-    ///
-    /// Quantized types return [`WeightsError::DequantNotImplemented`].
-    /// Dense `f32`/`f16` embeddings materialize in Phase 7; block dequant
-    /// arrives with the first quantized matmul path that needs it.
+    /// Materialize supported dense and quantized weights into a runtime [`Tensor`].
+    /// Other types return [`WeightsError::DequantNotImplemented`].
     ///
     /// # Errors
     ///
@@ -53,11 +51,19 @@ impl WeightTensor<'_> {
             .map_err(|_| WeightsError::InvalidElementCount {
                 name: self.info.name.clone(),
             })?;
+        dims.iter()
+            .try_fold(1usize, |n, &dim| n.checked_mul(dim))
+            .ok_or_else(|| WeightsError::InvalidElementCount {
+                name: self.info.name.clone(),
+            })?;
         let shape = Shape::new(dims)?;
 
         match self.info.ggml_type {
             GgmlType::F32 => self.decode_f32(shape),
             GgmlType::F16 => self.decode_f16(shape),
+            GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4K | GgmlType::Q6K => {
+                dequant::decode(self.info.ggml_type, &self.info.name, self.data, shape)
+            }
             other => Err(WeightsError::DequantNotImplemented {
                 name: self.info.name.clone(),
                 ggml_type: other,

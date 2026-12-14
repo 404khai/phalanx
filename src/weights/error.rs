@@ -75,12 +75,27 @@ pub enum WeightsError {
     },
 
     /// Payload byte length did not match the float element expectation.
-    #[error("tensor '{name}' f32/f16 payload has unexpected byte length {got}")]
+    #[error("tensor '{name}' float payload has unexpected byte length {got}")]
     InvalidFloatPayload {
         /// Tensor name.
         name: String,
         /// Byte length observed.
         got: usize,
+    },
+
+    /// Quantized payload byte length did not match the block expectation.
+    #[error(
+        "tensor '{name}' {ggml_type} payload has unexpected byte length {got}, expected {expected}"
+    )]
+    InvalidQuantPayload {
+        /// Tensor name.
+        name: String,
+        /// Type tag.
+        ggml_type: GgmlType,
+        /// Byte length observed.
+        got: usize,
+        /// Required byte length.
+        expected: u64,
     },
 
     /// Memory-map failed.
