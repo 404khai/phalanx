@@ -279,14 +279,15 @@ impl ModelConfig {
             ))
             .into());
         }
-        if let Some(vocab) = self.vocab_size
-            && vocab == 0
-        {
+        if self.vocab_size == Some(0) {
             return Err(ModelError::invalid("vocab_size must be > 0 when present").into());
         }
-        if let Some(scale) = &self.rope.scaling
-            && let Some(factor) = scale.factor
-            && (!factor.is_finite() || factor <= 0.0)
+        if self
+            .rope
+            .scaling
+            .as_ref()
+            .and_then(|scale| scale.factor)
+            .is_some_and(|factor| !factor.is_finite() || factor <= 0.0)
         {
             return Err(ModelError::invalid(
                 "rope.scaling.factor must be a finite value > 0 when present",

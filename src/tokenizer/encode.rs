@@ -72,8 +72,9 @@ pub(super) fn encode_greedy(vocab: &Vocabulary, text: &str) -> Result<Vec<u32>> 
             let ch = chars[i];
             let mut buf = [0u8; 4];
             let encoded = ch.encode_utf8(&mut buf);
-            if encoded.len() == 1
-                && let Some(id) = vocab.id(&format!("<0x{:02X}>", encoded.as_bytes()[0]))
+            if let Some(id) = (encoded.len() == 1)
+                .then(|| vocab.id(&format!("<0x{:02X}>", encoded.as_bytes()[0])))
+                .flatten()
             {
                 ids.push(id);
                 i += 1;
@@ -125,8 +126,10 @@ pub(super) fn encode_bpe(vocab: &Vocabulary, merges: &[MergeRule], text: &str) -
         let mut best: Option<(usize, usize)> = None; // (rank, index)
         for i in 0..symbols.len().saturating_sub(1) {
             let key = (symbols[i].clone(), symbols[i + 1].clone());
-            if let Some(&r) = rank.get(&key)
-                && best.is_none_or(|(best_rank, _)| r < best_rank)
+            if let Some(r) = rank
+                .get(&key)
+                .copied()
+                .filter(|&r| best.is_none_or(|(best_rank, _)| r < best_rank))
             {
                 best = Some((r, i));
             }

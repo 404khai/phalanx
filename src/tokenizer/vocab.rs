@@ -71,9 +71,7 @@ impl Vocabulary {
         token_types: Option<Vec<TokenType>>,
     ) -> Result<Self> {
         let n = tokens.len();
-        if let Some(scores) = &scores
-            && scores.len() != n
-        {
+        if let Some(scores) = scores.as_ref().filter(|scores| scores.len() != n) {
             return Err(TokenizerError::LengthMismatch {
                 key: "tokenizer.ggml.scores",
                 expected: n,
@@ -81,9 +79,7 @@ impl Vocabulary {
             }
             .into());
         }
-        if let Some(token_types) = &token_types
-            && token_types.len() != n
-        {
+        if let Some(token_types) = token_types.as_ref().filter(|types| types.len() != n) {
             return Err(TokenizerError::LengthMismatch {
                 key: "tokenizer.ggml.token_type",
                 expected: n,

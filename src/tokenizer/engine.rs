@@ -193,14 +193,10 @@ impl Tokenizer {
             encode_greedy(&self.vocab, text)?
         };
 
-        if options.add_bos
-            && let Some(bos) = self.special.bos
-        {
+        if let Some(bos) = self.special.bos.filter(|_| options.add_bos) {
             ids.insert(0, bos);
         }
-        if options.add_eos
-            && let Some(eos) = self.special.eos
-        {
+        if let Some(eos) = self.special.eos.filter(|_| options.add_eos) {
             ids.push(eos);
         }
 
