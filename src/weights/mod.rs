@@ -7,8 +7,8 @@
 //! | Memory-map GGUF file (`memmap2`) | ✅ |
 //! | Quantization block metadata (`block_size` / `type_size`) | ✅ |
 //! | Validate tensor payload bounds | ✅ |
-//! | Materialize `f32` / `f16` → [`crate::Tensor`] | ✅ |
-//! | Dequantize `Q4_K` / `Q8_0` / … | deferred (model kernels) |
+//! | Materialize `f32` / `f16` / `bf16` → [`crate::Tensor`] | ✅ |
+//! | Dequantize `Q4_0` / `Q8_0` / `Q4_K` / `Q6_K` | ✅ |
 //!
 //! # Design tradeoff
 //!
@@ -18,8 +18,7 @@
 //! | Read `tensor_data` into `Vec` | Pure safe Rust | Hosts can't open 70B models |
 //! | Per-tensor maps | Fine-grained | Complex offset math; little gain |
 //!
-//! Dequant kernels wait until Phase 7+ needs them against real layer shapes.
-
+mod dequant;
 mod error;
 mod quant;
 mod set;

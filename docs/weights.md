@@ -35,10 +35,18 @@ Dense types (`f32`, `f16`, …) use `block_size = 1`.
 |---|---|
 | `f32` | ✅ copy / reinterpret LE floats |
 | `f16` | ✅ expand via `half` |
-| Q4_0 / Q4_K / Q8_0 / … | ❌ `DequantNotImplemented` (Phase 7+) |
+| `bf16` | ✅ expand little-endian bfloat16 |
+| `Q4_0` / `Q8_0` | ✅ dequantize 32-element blocks |
+| `Q4_K` / `Q6_K` | ✅ dequantize 256-element superblocks |
+| Other types | ❌ `DequantNotImplemented` |
 
-Views are still available for quantized tensors (`WeightTensor::data`) so
-later kernels can dequant on the fly without a second file read.
+The quantized layouts follow ggml: `Q4_0` packs the first and second 16
+values into the low and high nibbles, respectively; `Q8_0` stores signed
+bytes. `Q4_K` uses eight packed 6-bit scales and minima, while `Q6_K` uses
+packed low/high bits and sixteen signed scales. Block multipliers are
+little-endian f16.
+Materialization checks the element count and exact payload size before decoding,
+and allocates an f32 copy. Views remain available through `WeightTensor::data`.
 
 ## API sketch
 
@@ -49,7 +57,6 @@ let weights = WeightSet::open_mmap("model.gguf")?;
 let view = weights.tensor("token_embd.weight")?;
 println!("{} bytes, quant={:?}", view.data.len(), view.quant);
 
-// Dense only for now:
 // let t = view.to_f32_tensor()?;
 ```
 
