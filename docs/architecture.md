@@ -67,15 +67,24 @@ flowchart TB
 
 ### Responsibilities
 
-| Component | Responsibility | Non-goals (Phase 12) |
+| Component | Responsibility | Non-goals |
 |---|---|---|
 | `cache::KvCache` | Pre-allocated per-layer K/V buffers | Paged / quantized KV |
 | `layers::Attention` | Causal GQA/MHA + RoPE + cached decode | FlashAttention |
-| `layers::SwiGlu` | Gated FFN forward | Residuals / decoder |
-| `layers::RmsNorm` | γ ⊙ x / RMS(x) | Residual block wiring |
+| `layers::SwiGlu` | Gated FFN forward | Residuals |
+| `layers::RmsNorm` | γ ⊙ x / RMS(x) | Residuals |
+| `layers::TransformerBlock` | Pre-norm attention and FFN residuals | Generation |
+| `model::LlamaModel` | Embedding, blocks, final norm and vocabulary projection | Sampling |
 | `layers::Rope` | Cos/sin cache + Q/K rotate | Standalone score kernel |
 | `layers::EmbeddingTable` | Token gather | Positions |
-| `weights` | mmap / materialize | Dequant kernels |
+| `weights` | mmap / materialize | Inference scheduling |
+
+The decoder applies `h = x + attention(attn_norm(x))`, followed by
+`y = h + ffn(ffn_norm(h))`. The output head uses `output.weight` when
+present and otherwise ties to `token_embd.weight`. Full and cached calls take
+row-major token IDs with explicit batch and sequence dimensions and return
+`[batch, seq, vocab]` logits. Cached calls advance all layers in lockstep
+and restore their lengths if execution fails.
 
 ## SwiGLU pipeline
 

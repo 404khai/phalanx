@@ -21,11 +21,11 @@ This matrix is the roadmap to full Odyssey compatibility. It does **not** author
 | RMSNorm | ✓ | `layers::RmsNorm` | Spec formula; **validated vs Odyssey** (`validate_rmsnorm`) |
 | SwiGLU FFN | ✓ | `layers::SwiGlu` | Spec formula; **validated vs Odyssey** (`validate_swiglu`, tol `1e-3`) |
 | Attention (causal / GQA) | ✓ | `layers::Attention` | Spec GQA/MHA; **validated vs Odyssey** (`validate_attention`, tol `1e-3`) |
-| Residual pre-norm block | ✗ | — | Phase 13 (helpers land with decoder) |
-| Final norm + LM head | ✗ | — | Phase 13 |
+| Residual pre-norm block | ✓ | `TransformerBlock` | Formula tested; Odyssey comparison pending |
+| Final norm + LM head | ✓ | `LlamaModel` | Uses `output.weight`, or tied token embeddings when absent |
 | KV cache | ✓ Partial | `cache::KvCache` | Pre-allocated `(B, H_kv, T, d)` + `Attention::forward_cached`; self-parity verified, Odyssey `validate_kv_cache.py` pending |
 | Sampling | ✗ | — | Phase 14 |
-| Full decoder forward | ✗ | — | Phase 13 |
+| Full decoder forward | ✓ | `LlamaModel` | Full/cached self-parity tested; Odyssey comparison pending |
 | Spec version negotiation | ✗ | — | Read `odyssey.spec.version` KV |
 | Numeric parity tests vs Odyssey | ✓ Partial | `validate_rope` / `validate_rmsnorm` | Shared suite: `../validation/` |
 
@@ -38,8 +38,8 @@ Legend: ✓ done · ✗ not done · Partial = present but not full Spec surface.
 ```mermaid
 flowchart TD
     Spec[Odyssey Spec 1.0.0]
-    Done[Done: Emb + RoPE + RMSNorm + Config + GGUF IO]
-    Next[Next: FFN → Attn → KV → Decoder → Sample]
+    Done[Done: Emb + RoPE + RMSNorm + FFN + Attn + KV + Decoder]
+    Next[Next: Sampling and generation]
     Spec --> Done --> Next
 ```
 

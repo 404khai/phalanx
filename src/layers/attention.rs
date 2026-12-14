@@ -783,7 +783,7 @@ fn attention_sdpa_cached(
     out
 }
 
-fn load_matrix(
+pub(crate) fn load_matrix(
     weights: &WeightSet,
     name: &str,
     expected_rows: usize,

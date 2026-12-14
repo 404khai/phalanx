@@ -15,8 +15,10 @@ mod architecture;
 mod config;
 mod error;
 pub(crate) mod keys;
+mod llama;
 
 pub use architecture::Architecture;
 pub use config::{AttentionConfig, DEFAULT_ROPE_FREQ_BASE, ModelConfig, RopeConfig, RopeScaling};
 pub use error::ModelError;
 pub use keys::keyed;
+pub use llama::{LlamaModel, OUTPUT_WEIGHT};
