@@ -77,7 +77,7 @@ impl EmbeddingTable {
         let dims = squeeze_trailing_ones(&view.info.dimensions);
         if dims.len() != 2 {
             return Err(LayersError::InvalidWeightShape {
-                name: TOKEN_EMBD_WEIGHT,
+                name: TOKEN_EMBD_WEIGHT.into(),
                 reason: format!(
                     "expected rank-2 [n_embd, n_vocab], got {:?}",
                     view.info.dimensions
@@ -90,7 +90,7 @@ impl EmbeddingTable {
         let n_vocab = usize_dim(dims[1], TOKEN_EMBD_WEIGHT)?;
         let expected_embd =
             usize::try_from(config.embedding_length).map_err(|_| LayersError::ConfigMismatch {
-                name: TOKEN_EMBD_WEIGHT,
+                name: TOKEN_EMBD_WEIGHT.into(),
                 reason: format!(
                     "embedding_length {} does not fit usize",
                     config.embedding_length
@@ -99,7 +99,7 @@ impl EmbeddingTable {
 
         if n_embd != expected_embd {
             return Err(LayersError::ConfigMismatch {
-                name: TOKEN_EMBD_WEIGHT,
+                name: TOKEN_EMBD_WEIGHT.into(),
                 reason: format!(
                     "tensor n_embd {n_embd} != config.embedding_length {expected_embd}"
                 ),
@@ -109,12 +109,12 @@ impl EmbeddingTable {
 
         if let Some(declared) = config.vocab_size {
             let declared = usize::try_from(declared).map_err(|_| LayersError::ConfigMismatch {
-                name: TOKEN_EMBD_WEIGHT,
+                name: TOKEN_EMBD_WEIGHT.into(),
                 reason: format!("vocab_size {declared} does not fit usize"),
             })?;
             if declared != n_vocab {
                 return Err(LayersError::ConfigMismatch {
-                    name: TOKEN_EMBD_WEIGHT,
+                    name: TOKEN_EMBD_WEIGHT.into(),
                     reason: format!("tensor n_vocab {n_vocab} != config.vocab_size {declared}"),
                 }
                 .into());
@@ -146,7 +146,7 @@ impl EmbeddingTable {
         let shape = weight.shape().as_slice();
         if shape.len() != 2 {
             return Err(LayersError::InvalidWeightShape {
-                name: TOKEN_EMBD_WEIGHT,
+                name: TOKEN_EMBD_WEIGHT.into(),
                 reason: format!("expected rank-2 [vocab, embd], got {shape:?}"),
             }
             .into());
@@ -155,7 +155,7 @@ impl EmbeddingTable {
         let embedding_length = shape[1];
         if vocab_size == 0 || embedding_length == 0 {
             return Err(LayersError::InvalidWeightShape {
-                name: TOKEN_EMBD_WEIGHT,
+                name: TOKEN_EMBD_WEIGHT.into(),
                 reason: "vocab_size and embedding_length must be > 0".into(),
             }
             .into());
@@ -240,7 +240,7 @@ fn squeeze_trailing_ones(dims: &[u64]) -> Vec<u64> {
 fn usize_dim(value: u64, name: &'static str) -> Result<usize> {
     usize::try_from(value).map_err(|_| {
         LayersError::InvalidWeightShape {
-            name,
+            name: name.into(),
             reason: format!("dimension {value} does not fit usize"),
         }
         .into()

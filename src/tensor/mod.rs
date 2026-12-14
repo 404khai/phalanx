@@ -18,11 +18,11 @@
 //!
 //! # Module map
 //!
-//! - [`dtype`] — element type tags
-//! - [`shape`] — dimensions + stride / offset helpers
-//! - [`dense`] — owned buffer + constructors
-//! - [`ops`] — element-wise, matmul, transpose
-//! - [`error`] — [`TensorError`]
+//! - `dtype` — element type tags
+//! - `shape` — dimensions + stride / offset helpers
+//! - `dense` — owned buffer + constructors
+//! - `ops` — element-wise, matmul, transpose
+//! - `error` — [`TensorError`]
 
 mod dense;
 mod dtype;

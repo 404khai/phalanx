@@ -117,14 +117,14 @@ impl Attention {
     ) -> Result<Self> {
         if num_heads == 0 || num_kv_heads == 0 || head_dim == 0 {
             return Err(LayersError::InvalidWeightShape {
-                name: "attn_q.weight",
+                name: "attn_q.weight".into(),
                 reason: "num_heads, num_kv_heads, and head_dim must be > 0".into(),
             }
             .into());
         }
         if num_heads % num_kv_heads != 0 {
             return Err(LayersError::InvalidWeightShape {
-                name: "attn_q.weight",
+                name: "attn_q.weight".into(),
                 reason: format!(
                     "num_heads ({num_heads}) must be divisible by num_kv_heads ({num_kv_heads})"
                 ),
@@ -141,7 +141,7 @@ impl Attention {
         let o = w_o.shape().as_slice();
         if q.len() != 2 || k.len() != 2 || v.len() != 2 || o.len() != 2 {
             return Err(LayersError::InvalidWeightShape {
-                name: "attn_q.weight",
+                name: "attn_q.weight".into(),
                 reason: format!("expected rank-2 weights, got q={q:?} k={k:?} v={v:?} o={o:?}"),
             }
             .into());
@@ -149,28 +149,28 @@ impl Attention {
         let hidden = q[1];
         if q[0] != q_out {
             return Err(LayersError::InvalidWeightShape {
-                name: "attn_q.weight",
+                name: "attn_q.weight".into(),
                 reason: format!("expected [{q_out}, {hidden}], got {q:?}"),
             }
             .into());
         }
         if k[0] != kv_out || k[1] != hidden {
             return Err(LayersError::InvalidWeightShape {
-                name: "attn_k.weight",
+                name: "attn_k.weight".into(),
                 reason: format!("expected [{kv_out}, {hidden}], got {k:?}"),
             }
             .into());
         }
         if v[0] != kv_out || v[1] != hidden {
             return Err(LayersError::InvalidWeightShape {
-                name: "attn_v.weight",
+                name: "attn_v.weight".into(),
                 reason: format!("expected [{kv_out}, {hidden}], got {v:?}"),
             }
             .into());
         }
         if o[0] != hidden || o[1] != q_out {
             return Err(LayersError::InvalidWeightShape {
-                name: "attn_output.weight",
+                name: "attn_output.weight".into(),
                 reason: format!("expected [{hidden}, {q_out}], got {o:?}"),
             }
             .into());
@@ -795,7 +795,7 @@ fn load_matrix(
             ..
         })) => {
             return Err(LayersError::InvalidWeightShape {
-                name: "attn_q.weight",
+                name: name.into(),
                 reason: format!("tensor '{name}' not found in weight set"),
             }
             .into());
@@ -806,7 +806,7 @@ fn load_matrix(
     let dims = squeeze_trailing_ones(&view.info.dimensions);
     if dims.len() != 2 {
         return Err(LayersError::InvalidWeightShape {
-            name: "attn_q.weight",
+            name: name.into(),
             reason: format!(
                 "expected rank-2 for '{name}', got {:?}",
                 view.info.dimensions
@@ -824,10 +824,10 @@ fn load_matrix(
         return view.to_f32_tensor()?.into_shape([rows, cols]);
     }
     if ne0 == rows && ne1 == cols {
-        return view.to_f32_tensor()?.into_shape([rows, cols]);
+        return view.to_f32_tensor()?.into_shape([cols, rows])?.transpose();
     }
     Err(LayersError::ConfigMismatch {
-        name: "attn_q.weight",
+        name: name.into(),
         reason: format!("'{name}' dims {dims:?} incompatible with expected [{rows}, {cols}]"),
     }
     .into())
@@ -844,7 +844,7 @@ fn squeeze_trailing_ones(dims: &[u64]) -> Vec<u64> {
 fn usize_dim(value: u64, name: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| {
         LayersError::InvalidWeightShape {
-            name: "attn_q.weight",
+            name: name.into(),
             reason: format!("{name}: dimension {value} does not fit usize"),
         }
         .into()
@@ -854,7 +854,7 @@ fn usize_dim(value: u64, name: &str) -> Result<usize> {
 fn usize_from_u32(value: u32, name: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| {
         LayersError::ConfigMismatch {
-            name: "attention",
+            name: "attention".into(),
             reason: format!("{name} {value} does not fit usize"),
         }
         .into()
@@ -864,6 +864,80 @@ fn usize_from_u32(value: u32, name: &str) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layers::test_support;
+
+    #[test]
+    fn loading_reports_actual_attention_weight_name() {
+        let names = [
+            "blk.3.attn_q.weight",
+            "blk.3.attn_k.weight",
+            "blk.3.attn_v.weight",
+            "blk.3.attn_output.weight",
+        ];
+        for bad in 1..4 {
+            let dims: Vec<&[u64]> = (0..4)
+                .map(|i| {
+                    if i == bad {
+                        &[3, 3][..]
+                    } else if i == 1 || i == 2 {
+                        &[4, 2][..]
+                    } else {
+                        &[4, 4][..]
+                    }
+                })
+                .collect();
+            let zeros = [0.0; 16];
+            let tensors: Vec<_> = names
+                .iter()
+                .zip(&dims)
+                .map(|(&name, &shape)| {
+                    let count = usize::try_from(shape.iter().product::<u64>()).unwrap();
+                    (name, shape, &zeros[..count])
+                })
+                .collect();
+            let weights = test_support::weights(&tensors);
+            let err = Attention::from_weights(&weights, 3, &test_support::config()).unwrap_err();
+            assert!(matches!(
+                err,
+                crate::PhalanxError::Layers(LayersError::ConfigMismatch { name, .. })
+                    if name == names[bad]
+            ));
+        }
+    }
+
+    #[test]
+    fn matrix_loading_handles_ggml_orientations() {
+        let name = "blk.3.attn_k.weight";
+        for (dims, data) in [
+            (&[3, 2][..], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0][..]),
+            (&[2, 3][..], &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0][..]),
+            (&[2, 3, 1, 1][..], &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0][..]),
+        ] {
+            let weights = test_support::weights(&[(name, dims, data)]);
+            let matrix = load_matrix(&weights, name, 2, 3).unwrap();
+            assert_eq!(matrix.shape().as_slice(), &[2, 3]);
+            assert_eq!(matrix.as_slice(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        }
+        let weights = test_support::weights(&[(name, &[2, 2], &[1.0, 2.0, 3.0, 4.0])]);
+        assert_eq!(
+            load_matrix(&weights, name, 2, 2).unwrap().as_slice(),
+            &[1.0, 2.0, 3.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn matrix_loading_reports_missing_and_wrong_rank_names() {
+        let name = "blk.3.attn_v.weight";
+        let weights = test_support::weights(&[(name, &[2, 2, 2], &[0.0; 8])]);
+        for target in [name, "blk.3.attn_k.weight"] {
+            let err = load_matrix(&weights, target, 2, 4).unwrap_err();
+            assert!(matches!(
+                err,
+                crate::PhalanxError::Layers(LayersError::InvalidWeightShape { name, .. })
+                    if name == target
+            ));
+        }
+    }
 
     fn toy_attn(heads: usize, kv: usize, head_dim: usize) -> Attention {
         let hidden = heads * head_dim;

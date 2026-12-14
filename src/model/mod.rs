@@ -6,10 +6,10 @@
 //!
 //! # Module map
 //!
-//! - [`architecture`] — [`Architecture`] enum (`llama` today)
-//! - [`config`] — [`ModelConfig`] + attention / `RoPE` sub-configs
-//! - [`keys`] — `{arch}.*` metadata suffixes
-//! - [`error`] — [`ModelError`]
+//! - `architecture` — [`Architecture`] enum (`llama` today)
+//! - `config` — [`ModelConfig`] + attention / `RoPE` sub-configs
+//! - `keys` — `{arch}.*` metadata suffixes
+//! - `error` — [`ModelError`]
 
 mod architecture;
 mod config;

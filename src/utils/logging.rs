@@ -32,7 +32,7 @@ pub struct LogConfig {
     /// Filter directive string, e.g. `"info"` or `"phalanx=debug,warn"`.
     ///
     /// When `None`, the subscriber reads `RUST_LOG`, falling back to
-    /// [`DEFAULT_ENV_FILTER`].
+    /// `info`.
     pub filter: Option<String>,
 
     /// Include the log target (module path) in each line.

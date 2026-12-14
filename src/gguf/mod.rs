@@ -22,11 +22,11 @@
 //!
 //! # Module map
 //!
-//! - [`types`] — magic, versions, `ggml_type`, alignment helpers
-//! - [`value`] — decoded metadata values
-//! - [`tensor_info`] — tensor directory records
-//! - [`file`] — [`GgufFile`] parse entrypoints
-//! - [`error`] — [`GgufError`]
+//! - `types` — magic, versions, `ggml_type`, alignment helpers
+//! - `value` — decoded metadata values
+//! - `tensor_info` — tensor directory records
+//! - `file` — [`GgufFile`] parse entrypoints
+//! - `error` — [`GgufError`]
 
 mod error;
 mod file;
