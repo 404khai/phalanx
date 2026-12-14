@@ -6,8 +6,8 @@
 //!
 //! # Module map
 //!
-//! - [`kv`] — [`LayerKvCache`] and [`KvCache`]
-//! - [`error`] — [`CacheError`]
+//! - `kv` — [`LayerKvCache`] and [`KvCache`]
+//! - `error` — [`CacheError`]
 
 mod error;
 mod kv;
