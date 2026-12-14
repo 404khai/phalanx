@@ -24,6 +24,7 @@ use tracing::debug;
 
 use super::error::LayersError;
 use super::rope::Rope;
+use crate::cache::{CacheError, LayerKvCache};
 use crate::errors::Result;
 use crate::model::ModelConfig;
 use crate::tensor::{Shape, Tensor};
@@ -351,6 +352,143 @@ impl Attention {
         let out_flat = linear(&merged_t, &self.w_o)?;
         out_flat.into_shape(shape.to_vec())
     }
+
+    /// Apply causal attention using a pre-allocated [`LayerKvCache`].
+    ///
+    /// Supports prefill (`cache.seq_len() == 0`, `seq >= 1`), chunked prefill,
+    /// and incremental single-token decode (`seq == 1`).
+    ///
+    /// When `rope` is `Some`, new Q and K projections are rotated at
+    /// `position_offset = cache.seq_len()` so absolute rotary positions match
+    /// full-sequence prefill (Odyssey Spec v1.0.0). Rotated K/V are appended to
+    /// `cache`, and Q attends over all `0..cache.seq_len()` cached positions
+    /// with causal masking.
+    ///
+    /// If validation or `RoPE` fails, `cache` is left unmodified.
+    ///
+    /// Accepted shapes: `[seq, D]` (requires `cache.batch_size() == 1`) or
+    /// `[batch, seq, D]` (requires `cache.batch_size() == batch`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LayersError::InvalidActivationShape`], [`CacheError::BatchMismatch`],
+    /// [`CacheError::HeadLayoutMismatch`], [`CacheError::CapacityExceeded`], or
+    /// `RoPE` / matmul errors.
+    pub fn forward_cached(
+        &self,
+        input: &Tensor,
+        rope: Option<&Rope>,
+        cache: &mut LayerKvCache,
+    ) -> Result<Tensor> {
+        let shape = input.shape().as_slice();
+        if shape.len() < 2 {
+            return Err(LayersError::InvalidActivationShape {
+                op: "attention",
+                reason: format!("expected rank >= 2 with last dim D, got {shape:?}"),
+            }
+            .into());
+        }
+        let dim = shape[shape.len() - 1];
+        if dim != self.hidden_size {
+            return Err(LayersError::InvalidActivationShape {
+                op: "attention",
+                reason: format!(
+                    "last dim {dim} != configured hidden_size {}",
+                    self.hidden_size
+                ),
+            }
+            .into());
+        }
+
+        let (batch, seq) = if shape.len() == 2 {
+            (1usize, shape[0])
+        } else if shape.len() == 3 {
+            (shape[0], shape[1])
+        } else {
+            return Err(LayersError::InvalidActivationShape {
+                op: "attention",
+                reason: format!("expected rank 2 or 3, got rank {} ({shape:?})", shape.len()),
+            }
+            .into());
+        };
+
+        if cache.batch_size() != batch {
+            return Err(CacheError::BatchMismatch {
+                expected: cache.batch_size(),
+                actual: batch,
+            }
+            .into());
+        }
+        if cache.num_kv_heads() != self.num_kv_heads || cache.head_dim() != self.head_dim {
+            return Err(CacheError::HeadLayoutMismatch {
+                reason: format!(
+                    "attention has (num_kv_heads={}, head_dim={}) but cache has ({}, {})",
+                    self.num_kv_heads,
+                    self.head_dim,
+                    cache.num_kv_heads(),
+                    cache.head_dim()
+                ),
+            }
+            .into());
+        }
+
+        // Check capacity up-front so we do no work and leave cache untouched on overflow.
+        cache.check_capacity(seq)?;
+        let past_len = cache.seq_len();
+
+        let flat = input.reshape([batch * seq, self.hidden_size])?;
+        let q = linear(&flat, &self.w_q)?;
+        let k = linear(&flat, &self.w_k)?;
+        let v = linear(&flat, &self.w_v)?;
+
+        let mut q_heads = reshape_heads(q.as_slice(), batch, seq, self.num_heads, self.head_dim);
+        let mut k_heads = reshape_heads(k.as_slice(), batch, seq, self.num_kv_heads, self.head_dim);
+        let v_heads = reshape_heads(v.as_slice(), batch, seq, self.num_kv_heads, self.head_dim);
+
+        if let Some(rope) = rope {
+            apply_rope_batched(
+                &mut q_heads,
+                rope,
+                batch,
+                seq,
+                self.num_heads,
+                self.head_dim,
+                past_len,
+            )?;
+            apply_rope_batched(
+                &mut k_heads,
+                rope,
+                batch,
+                seq,
+                self.num_kv_heads,
+                self.head_dim,
+                past_len,
+            )?;
+        }
+
+        cache.append_raw(&k_heads, &v_heads, seq)?;
+
+        #[allow(clippy::cast_precision_loss)]
+        let scale = 1.0f64 / (self.head_dim as f64).sqrt();
+        let ctx = attention_sdpa_cached(
+            &q_heads,
+            cache,
+            batch,
+            self.num_heads,
+            seq,
+            past_len,
+            self.head_dim,
+            scale,
+        );
+
+        let merged = merge_heads(&ctx, batch, self.num_heads, seq, self.head_dim);
+        let merged_t = Tensor::from_vec(
+            merged,
+            Shape::new([batch * seq, self.num_heads * self.head_dim])?,
+        )?;
+        let out_flat = linear(&merged_t, &self.w_o)?;
+        out_flat.into_shape(shape.to_vec())
+    }
 }
 
 /// `nn.Linear`-style product: `x @ Wᵀ` for `W` shaped `[out, in]`.
@@ -552,6 +690,99 @@ fn attention_sdpa(
     out
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::needless_range_loop
+)]
+fn attention_sdpa_cached(
+    q: &[f32],
+    cache: &LayerKvCache,
+    batch: usize,
+    heads: usize,
+    q_seq: usize,
+    past_len: usize,
+    head_dim: usize,
+    scale: f64,
+) -> Vec<f32> {
+    let total_len = cache.seq_len();
+    let groups = heads / cache.num_kv_heads();
+    let mut out = vec![0.0f32; batch * heads * q_seq * head_dim];
+    let mut scores = vec![0.0f32; total_len];
+    let mut weights = vec![0.0f32; total_len];
+
+    for b in 0..batch {
+        for h in 0..heads {
+            let kv_h = h / groups;
+            let k_slice = cache
+                .k_head_slice(b, kv_h)
+                .expect("validated batch and kv_head bounds");
+            let v_slice = cache
+                .v_head_slice(b, kv_h)
+                .expect("validated batch and kv_head bounds");
+            let q_base = (b * heads + h) * q_seq * head_dim;
+
+            for s in 0..q_seq {
+                let abs_pos = past_len + s;
+                let max_key = (abs_pos + 1).min(total_len);
+                let qb = q_base + s * head_dim;
+
+                // Compute unmasked scores[0..max_key] and mask future keys.
+                let mut max_v = f32::NEG_INFINITY;
+                for t in 0..max_key {
+                    let mut acc = 0.0f64;
+                    let kb = t * head_dim;
+                    for d in 0..head_dim {
+                        acc += f64::from(q[qb + d]) * f64::from(k_slice[kb + d]);
+                    }
+                    let sc = (acc * scale) as f32;
+                    scores[t] = sc;
+                    if sc > max_v {
+                        max_v = sc;
+                    }
+                }
+                for t in max_key..total_len {
+                    scores[t] = f32::NEG_INFINITY;
+                }
+
+                if max_v.is_finite() {
+                    let mut sum = 0.0f64;
+                    for t in 0..max_key {
+                        let e = if scores[t].is_finite() {
+                            (f64::from(scores[t] - max_v)).exp()
+                        } else {
+                            0.0
+                        };
+                        weights[t] = e as f32;
+                        sum += e;
+                    }
+                    for t in max_key..total_len {
+                        weights[t] = 0.0;
+                    }
+                    let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                    for t in 0..max_key {
+                        weights[t] = (f64::from(weights[t]) * inv) as f32;
+                    }
+                } else {
+                    for t in 0..total_len {
+                        weights[t] = 0.0;
+                    }
+                }
+
+                // context[s] = Σ_{t < max_key} weights[t] * v[t]
+                for d in 0..head_dim {
+                    let mut acc = 0.0f64;
+                    for t in 0..max_key {
+                        acc += f64::from(weights[t]) * f64::from(v_slice[t * head_dim + d]);
+                    }
+                    out[q_base + s * head_dim + d] = acc as f32;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn load_matrix(
     weights: &WeightSet,
     name: &str,
@@ -718,5 +949,222 @@ mod tests {
         let input = Tensor::from_vec(data, Shape::new([2, 3, 8]).unwrap()).unwrap();
         let out = attn.forward(&input, None, 0).unwrap();
         assert!(out.as_slice().iter().all(|v| v.is_finite()));
+    }
+
+    fn toy_rope(head_dim: usize, max_pos: usize) -> Rope {
+        use crate::model::RopeConfig;
+        Rope::from_rope_config(
+            &RopeConfig {
+                dimension_count: u32::try_from(head_dim).unwrap(),
+                freq_base: 10_000.0,
+                scaling: None,
+            },
+            head_dim,
+            max_pos,
+        )
+        .unwrap()
+    }
+
+    fn slice_seq_3d(x: &Tensor, start: usize, len: usize) -> Tensor {
+        let shape = x.shape().as_slice();
+        let (batch, seq, dim) = (shape[0], shape[1], shape[2]);
+        let src = x.as_slice();
+        let mut out = Vec::with_capacity(batch * len * dim);
+        for b in 0..batch {
+            let base = (b * seq + start) * dim;
+            out.extend_from_slice(&src[base..base + len * dim]);
+        }
+        Tensor::from_vec(out, Shape::new([batch, len, dim]).unwrap()).unwrap()
+    }
+
+    fn concat_seq_3d(chunks: &[Tensor]) -> Tensor {
+        let first = chunks[0].shape().as_slice();
+        let (batch, dim) = (first[0], first[2]);
+        let total_seq: usize = chunks.iter().map(|c| c.shape().as_slice()[1]).sum();
+        let mut out = Vec::with_capacity(batch * total_seq * dim);
+        for b in 0..batch {
+            for c in chunks {
+                let s = c.shape().as_slice()[1];
+                let base = b * s * dim;
+                out.extend_from_slice(&c.as_slice()[base..base + s * dim]);
+            }
+        }
+        Tensor::from_vec(out, Shape::new([batch, total_seq, dim]).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn cached_prefill_and_single_token_decode_matches_full_gqa_with_rope() {
+        let (heads, kv, head_dim) = (4, 2, 8);
+        let hidden = heads * head_dim;
+        let seq = 7;
+        let prefill_len = 4;
+        let attn = toy_attn(heads, kv, head_dim);
+        let rope = toy_rope(head_dim, 16);
+
+        #[allow(clippy::cast_precision_loss)]
+        let x_data: Vec<f32> = (0..seq * hidden)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.05)
+            .collect();
+        let x_full = Tensor::from_vec(x_data, Shape::new([1, seq, hidden]).unwrap()).unwrap();
+
+        let y_full = attn.forward(&x_full, Some(&rope), 0).unwrap();
+
+        let mut cache = LayerKvCache::new(1, kv, 16, head_dim).unwrap();
+        let mut outputs = Vec::new();
+        let prefill = slice_seq_3d(&x_full, 0, prefill_len);
+        outputs.push(
+            attn.forward_cached(&prefill, Some(&rope), &mut cache)
+                .unwrap(),
+        );
+        assert_eq!(cache.seq_len(), prefill_len);
+
+        for pos in prefill_len..seq {
+            let tok = slice_seq_3d(&x_full, pos, 1);
+            outputs.push(attn.forward_cached(&tok, Some(&rope), &mut cache).unwrap());
+            assert_eq!(cache.seq_len(), pos + 1);
+        }
+
+        let y_cached = concat_seq_3d(&outputs);
+        assert_eq!(y_cached.shape(), y_full.shape());
+        let max_err = y_cached
+            .as_slice()
+            .iter()
+            .zip(y_full.as_slice())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-6, "cached vs full max_err = {max_err}");
+    }
+
+    #[test]
+    fn cached_chunked_prefill_matches_full_mha_with_rope() {
+        let (heads, kv, head_dim) = (4, 4, 8);
+        let hidden = heads * head_dim;
+        let seq = 9;
+        let attn = toy_attn(heads, kv, head_dim);
+        let rope = toy_rope(head_dim, 16);
+
+        #[allow(clippy::cast_precision_loss)]
+        let x_data: Vec<f32> = (0..2 * seq * hidden)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.04)
+            .collect();
+        let x_full = Tensor::from_vec(x_data, Shape::new([2, seq, hidden]).unwrap()).unwrap();
+        let y_full = attn.forward(&x_full, Some(&rope), 0).unwrap();
+
+        let mut cache = LayerKvCache::new(2, kv, 16, head_dim).unwrap();
+        let mut outputs = Vec::new();
+        let mut offset = 0;
+        for chunk_len in [3, 2, 1, 3] {
+            let chunk = slice_seq_3d(&x_full, offset, chunk_len);
+            outputs.push(
+                attn.forward_cached(&chunk, Some(&rope), &mut cache)
+                    .unwrap(),
+            );
+            offset += chunk_len;
+        }
+        assert_eq!(cache.seq_len(), seq);
+
+        let y_cached = concat_seq_3d(&outputs);
+        let max_err = y_cached
+            .as_slice()
+            .iter()
+            .zip(y_full.as_slice())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-6, "chunked cached vs full max_err = {max_err}");
+    }
+
+    #[test]
+    fn cached_rank2_input_matches_full_without_rope() {
+        let (heads, kv, head_dim) = (4, 2, 4);
+        let hidden = heads * head_dim;
+        let seq = 5;
+        let attn = toy_attn(heads, kv, head_dim);
+
+        #[allow(clippy::cast_precision_loss)]
+        let x_data: Vec<f32> = (0..seq * hidden)
+            .map(|i| ((i % 9) as f32 - 4.0) * 0.1)
+            .collect();
+        let x_full = Tensor::from_vec(x_data.clone(), Shape::new([seq, hidden]).unwrap()).unwrap();
+        let y_full = attn.forward(&x_full, None, 0).unwrap();
+
+        let mut cache = LayerKvCache::new(1, kv, 8, head_dim).unwrap();
+        let mut flat_out = Vec::with_capacity(seq * hidden);
+        for pos in 0..seq {
+            let row = Tensor::from_vec(
+                x_data[pos * hidden..(pos + 1) * hidden].to_vec(),
+                Shape::new([1, hidden]).unwrap(),
+            )
+            .unwrap();
+            let y = attn.forward_cached(&row, None, &mut cache).unwrap();
+            assert_eq!(y.shape().as_slice(), &[1, hidden]);
+            flat_out.extend_from_slice(y.as_slice());
+        }
+
+        let max_err = flat_out
+            .iter()
+            .zip(y_full.as_slice())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-6, "rank2 cached vs full max_err = {max_err}");
+    }
+
+    #[test]
+    fn cached_rejects_overflow_and_mismatched_cache_layout() {
+        let attn = toy_attn(4, 2, 8);
+        let mut cache = LayerKvCache::new(1, 2, 3, 8).unwrap();
+
+        // Overflow on single prefill.
+        let err = attn
+            .forward_cached(&Tensor::ones([1, 4, 32]).unwrap(), None, &mut cache)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::PhalanxError::Cache(CacheError::CapacityExceeded { .. })
+        ));
+        assert_eq!(cache.seq_len(), 0);
+
+        // Batch mismatch.
+        let err = attn
+            .forward_cached(&Tensor::ones([2, 1, 32]).unwrap(), None, &mut cache)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::PhalanxError::Cache(CacheError::BatchMismatch {
+                expected: 1,
+                actual: 2
+            })
+        ));
+
+        // Head layout mismatch.
+        let mut wrong_kv = LayerKvCache::new(1, 4, 8, 8).unwrap();
+        let err = attn
+            .forward_cached(&Tensor::ones([1, 1, 32]).unwrap(), None, &mut wrong_kv)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::PhalanxError::Cache(CacheError::HeadLayoutMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn cached_sdpa_skips_non_finite_scores_matching_full_sdpa() {
+        let mut cache = LayerKvCache::new(1, 1, 4, 2).unwrap();
+        let k = Tensor::from_vec(
+            vec![1.0, 0.0, f32::NAN, 0.0],
+            Shape::new([1, 1, 2, 2]).unwrap(),
+        )
+        .unwrap();
+        let v =
+            Tensor::from_vec(vec![3.0, 4.0, 5.0, 6.0], Shape::new([1, 1, 2, 2]).unwrap()).unwrap();
+        cache.append(&k, &v).unwrap();
+
+        let q = vec![1.0f32, 0.0];
+        let out = attention_sdpa_cached(&q, &cache, 1, 1, 1, 1, 2, 1.0);
+        assert!(
+            out.iter().all(|v| v.is_finite()),
+            "expected finite output, got {out:?}"
+        );
+        assert!((out[0] - 3.0).abs() < 1e-6);
+        assert!((out[1] - 4.0).abs() < 1e-6);
     }
 }

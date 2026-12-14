@@ -1,4 +1,4 @@
-# Architecture — Phase 11
+# Architecture — Phase 12
 
 This document tracks architectural intent as Phalanx grows. Update it every
 phase; the README embeds a summary diagram for quick reading.
@@ -11,7 +11,7 @@ phase; the README embeds a summary diagram for quick reading.
 - **Educational clarity** — diagrams and notes explain *why*, not only *what*.
 - **Odyssey parity** — Rule 6: claim Spec compliance only after `validate_*` PASSes.
 
-## Phase 11 component map
+## Phase 12 component map
 
 ```mermaid
 flowchart TB
@@ -27,6 +27,7 @@ flowchart TB
     rms["layers::RmsNorm"]
     ffn["layers::SwiGlu"]
     attn["layers::Attention"]
+    cache["cache::KvCache"]
     tensor["tensor::Tensor"]
 
     main --> lib
@@ -39,6 +40,8 @@ flowchart TB
     lib --> rope
     lib --> rms
     lib --> ffn
+    lib --> attn
+    lib --> cache
     lib --> tensor
     tok --> gguf
     weights --> gguf
@@ -50,18 +53,25 @@ flowchart TB
     rms --> weights
     ffn --> model
     ffn --> weights
+    attn --> model
+    attn --> weights
+    attn --> cache
+    cache --> model
     emb --> tensor
     rope --> tensor
     rms --> tensor
     ffn --> tensor
+    attn --> tensor
+    cache --> tensor
 ```
 
 ### Responsibilities
 
-| Component | Responsibility | Non-goals (Phase 11) |
+| Component | Responsibility | Non-goals (Phase 12) |
 |---|---|---|
+| `cache::KvCache` | Pre-allocated per-layer K/V buffers | Paged / quantized KV |
+| `layers::Attention` | Causal GQA/MHA + RoPE + cached decode | FlashAttention |
 | `layers::SwiGlu` | Gated FFN forward | Residuals / decoder |
-| `layers::Attention` | Causal GQA/MHA + optional RoPE | KV cache / FlashAttention |
 | `layers::RmsNorm` | γ ⊙ x / RMS(x) | Residual block wiring |
 | `layers::Rope` | Cos/sin cache + Q/K rotate | Standalone score kernel |
 | `layers::EmbeddingTable` | Token gather | Positions |
@@ -102,7 +112,8 @@ flowchart LR
 | `tokenizer` | Vocab, specials, encode/decode | Phase 4 |
 | `weights` | mmap, quant meta, materialize | Phase 5 |
 | `model` | Architecture + hyperparameters | Phase 6 |
-| `layers` | Embedding + RoPE + RMSNorm + SwiGLU | Phase 7–**10** |
+| `layers` | Embedding + RoPE + RMSNorm + SwiGLU + Attention | Phase 7–11 |
+| `cache` | Pre-allocated per-layer KV cache | **Phase 12** |
 
 ## Tradeoffs recorded
 

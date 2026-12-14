@@ -3,8 +3,8 @@
 //! A high-performance, educational inference runtime for decoder-only
 //! language models, beginning with GGUF-format weights.
 //!
-//! Phase 11 adds [`layers::Attention`]: causal multi-head / GQA with optional
-//! [`layers::Rope`] on Q/K.
+//! Phase 12 adds [`cache::KvCache`] / [`cache::LayerKvCache`] and
+//! [`layers::Attention::forward_cached`] for incremental autoregressive decode.
 //!
 //! # Crate layout
 //!
@@ -15,10 +15,12 @@
 //! - [`weights`] — mmap + quant metadata + dense materialization
 //! - [`model`] — architecture + transformer config
 //! - [`layers`] — embedding, `RoPE`, `RMSNorm`, `SwiGLU`, attention
+//! - [`cache`] — pre-allocated per-layer KV cache for incremental decode
 //! - [`utils`] — cross-cutting helpers (logging today; more later)
 
 #![doc(html_root_url = "https://docs.rs/phalanx/0.1.0")]
 
+pub mod cache;
 pub mod errors;
 pub mod gguf;
 pub mod layers;
@@ -28,6 +30,7 @@ pub mod tokenizer;
 pub mod utils;
 pub mod weights;
 
+pub use cache::{CacheError, KvCache, LayerKvCache};
 pub use errors::{PhalanxError, Result};
 pub use gguf::{GgmlType, GgufError, GgufFile, GgufHeader, MetadataValue, TensorInfo};
 pub use layers::{
@@ -61,7 +64,7 @@ mod tests {
     #[test]
     fn version_is_semver_like() {
         // Keep the public constant honest: packaging mistakes should fail CI.
-        assert!(!VERSION.is_empty());
+        assert_ne!(VERSION, "");
         assert!(VERSION.contains('.'));
     }
 

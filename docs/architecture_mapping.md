@@ -58,8 +58,7 @@ flowchart TB
 | RMSNorm | `*.attention_norm` / `ffn_norm` / `norm` | `blk.*.attn_norm` / `ffn_norm` / `output_norm` | `RmsNorm` ✓ |
 | SwiGLU | `w1/w3/w2` | `blk.*.ffn_gate/up/down` | `SwiGlu` ✓ |
 | Attention | `wq/wk/wv/wo` | `blk.*.attn_q/k/v/output` | `Attention` ✓ |
-| SwiGLU | `w1/w3/w2` | `ffn_gate/up/down` | Planned |
-| KV cache | runtime state | — | Planned |
+| KV cache | runtime state | — | `KvCache` / `LayerKvCache` ✓ |
 | LM head | `output.weight` | `output.weight` | Planned |
 | Sampler | — | — | Planned |
 
@@ -74,7 +73,8 @@ flowchart TB
 | RoPE | `Rope::forward` on Q/K |
 | RMSNorm | `RmsNorm::forward` on residual stream |
 | SwiGLU | `SwiGlu::forward` |
-| Attention | `Attention::forward` |
+| Attention | `Attention::forward` / `Attention::forward_cached` |
+| KV cache | `KvCache` / `LayerKvCache` |
 | Attn / block residuals | Not wired |
 | Logits / sample | Not wired |
 
@@ -100,7 +100,7 @@ flowchart LR
 
 1. Require / read `odyssey.spec.version`
 2. Native load of `odyssey-bpe` artifacts (parity with Python)
-3. RMSNorm → SwiGLU → Attention ✓ → KV → Decoder → Sampling
+3. RMSNorm → SwiGLU → Attention ✓ → KV ✓ → Decoder → Sampling
 4. Golden parity tests against Odyssey tensors
 
 ---

@@ -8,7 +8,7 @@ Phalanx is built to be both:
 1. a **production-minded systems codebase** (correctness, structure, performance), and
 2. a **mini textbook** for how LLM inference actually works under the hood.
 
-> Status: **Phase 11 complete** — causal GQA / MHA `Attention` with optional `RoPE` on Q/K.
+> Status: **Phase 12 complete** — pre-allocated `KvCache` / `LayerKvCache` and `Attention::forward_cached` incremental decode.
 >
 > **Odyssey alignment:** Phalanx is the reference inference runtime for Odyssey.
 > Target contract: [Odyssey Spec v1.0.0](../odyssey/spec/README.md) ·
@@ -39,8 +39,8 @@ Eventually Phalanx should support:
 | RMSNorm                                   | **Phase 9**             |
 | SwiGLU feed-forward                       | **Phase 10**            |
 | Attention (GQA / MHA)                     | **Phase 11**            |
-| Decoder-only transformers                 | Planned (Phase 12–13)   |
-| KV cache                                  | Planned (Phase 12)      |
+| KV cache                                  | **Phase 12**            |
+| Decoder-only transformers                 | Planned (Phase 13)      |
 | Sampling (greedy, temp, top-k/p, min-p)   | Planned (Phase 14)      |
 | Streaming generation                      | Planned (Phase 15)      |
 | CLI + library API                         | Partial (banner CLI)    |
@@ -53,7 +53,7 @@ Eventually Phalanx should support:
 
 
 
-## Architecture (Phase 11)
+## Architecture (Phase 12)
 
 ```mermaid
 flowchart TB
@@ -74,10 +74,11 @@ flowchart TB
         Rms["layers::RmsNorm"]
         Ffn["layers::SwiGlu"]
         Attn["layers::Attention"]
+        Cache["cache::KvCache"]
     end
 
     subgraph future [Future phases]
-        Decoder["KV cache / decoder"]
+        Decoder["Decoder / Transformer"]
     end
 
     CLI --> API
@@ -91,6 +92,8 @@ flowchart TB
     API --> Rope
     API --> Rms
     API --> Ffn
+    API --> Attn
+    API --> Cache
     Tok --> GGUF
     Weights --> GGUF
     Model --> GGUF
@@ -101,22 +104,31 @@ flowchart TB
     Rms --> Weights
     Ffn --> Model
     Ffn --> Weights
+    Attn --> Model
+    Attn --> Weights
+    Attn --> Cache
+    Cache --> Model
     Emb --> Tensor
     Rope --> Tensor
     Rms --> Tensor
     Ffn --> Tensor
+    Attn --> Tensor
+    Cache --> Tensor
     Weights --> Tensor
     Emb -.-> Decoder
     Rope -.-> Decoder
     Rms -.-> Decoder
     Ffn -.-> Decoder
+    Attn -.-> Decoder
+    Cache -.-> Decoder
 ```
 
 See [docs/architecture.md](docs/architecture.md), [docs/gguf.md](docs/gguf.md),
 [docs/tokenizer.md](docs/tokenizer.md), [docs/weights.md](docs/weights.md),
 [docs/model.md](docs/model.md), [docs/embeddings.md](docs/embeddings.md),
 [docs/rope.md](docs/rope.md), [docs/rmsnorm.md](docs/rmsnorm.md),
-[docs/swiglu.md](docs/swiglu.md), and Odyssey alignment docs
+[docs/swiglu.md](docs/swiglu.md), [docs/attention.md](docs/attention.md),
+[docs/kv-cache.md](docs/kv-cache.md), and Odyssey alignment docs
 ([spec-compliance](docs/spec-compliance.md),
 [compatibility](docs/compatibility.md),
 [architecture_mapping](docs/architecture_mapping.md)).
@@ -246,6 +258,14 @@ Block dequant kernels arrive with later layer work.
 - [x] Cross-implementation validator `validate_attention` (vs Odyssey)
 - [x] Docs: `docs/attention.md`
 
+#### Phase 12
+
+- [x] `cache::KvCache` & `cache::LayerKvCache` — pre-allocated `[B, H_kv, max_seq_len, d]` buffers
+- [x] `Attention::forward_cached` — prefill, chunked prefill, and incremental single-token decode with `RoPE`
+- [x] Hard overflow errors (`CacheError::CapacityExceeded`), `clear()`, and `truncate()`
+- [x] Validator binary `validate_kv_cache`
+- [x] Docs: `docs/kv-cache.md`
+
 ### Known limitations
 
 - Only `general.architecture = "llama"` is configured (others rejected).
@@ -258,11 +278,11 @@ Block dequant kernels arrive with later layer work.
 - Crate `unsafe_code` is `deny` (not `forbid`); only `weights::storage` opts in.
 - Pre-norm residual block wiring waits for the decoder (Phase 13).
 - SwiGLU / Attention cross-impl abs tolerance is `1e-3` (GEMM accum order; mean ≪ `1e-6`).
-- Attention is prefill-style (full sequence); decode + KV cache is Phase 12.
+- KV cache is contiguous per-layer `f32` (no paged / quantized KV cache in Spec v1).
 
 ### Next phase preview
 
-**Phase 12 — KV Cache:** incremental decode with cached K/V tensors.
+**Phase 13 — Decoder:** pre-norm residual `TransformerBlock`, final `RMSNorm` + LM head, and full decoder forward (prefill + cached decode).
 
 ---
 
@@ -283,8 +303,9 @@ Block dequant kernels arrive with later layer work.
 | 8     | Rotary embeddings (`RoPE`)                            |
 | 9     | RMSNorm                                               |
 | 10     | SwiGLU FFN                                            |
-| **11** | Attention (GQA) ← **you are here**                    |
-| 12–13 | KV cache → Decoder                                    |
+| 11    | Attention (GQA)                                       |
+| **12** | KV cache ← **you are here**                           |
+| 13    | Decoder (Transformer blocks + LM head)                |
 | 14–16 | Sampling → streaming generation → full CLI            |
 | 17–20 | Profiling → benchmarks → examples → docs polish       |
 
@@ -411,6 +432,19 @@ let y = attn.forward(&x, /*rope*/ None, 0)?;
 See [docs/attention.md](docs/attention.md). Cross-check: `cargo run --bin validate_attention`.
 
 
+### KV Cache (library)
+
+```rust
+use phalanx::{Attention, KvCache, Rope};
+
+let mut cache = KvCache::from_config(&config, /*batch_size*/ 1)?;
+let y_prefill = attn.forward_cached(&prompt, Some(&rope), cache.layer_mut(0)?)?;
+let y_step = attn.forward_cached(&next_token, Some(&rope), cache.layer_mut(0)?)?;
+```
+
+See [docs/kv-cache.md](docs/kv-cache.md). Validator: `cargo run --bin validate_kv_cache`.
+
+
 ### Tensor API
 
 ```rust
@@ -460,14 +494,15 @@ cargo build --release
 
 
 
-### Project layout (Phase 11)
+### Project layout (Phase 12)
 
 ```text
 phalanx/
 ├── src/
 │   ├── lib.rs           # library root & public re-exports
 │   ├── main.rs          # thin CLI entrypoint
-│   ├── bin/             # validate_rope, validate_rmsnorm, validate_swiglu
+│   ├── bin/             # validate_rope, validate_rmsnorm, validate_swiglu, validate_attention, validate_kv_cache
+│   ├── cache/           # pre-allocated KvCache / LayerKvCache
 │   ├── errors/          # typed PhalanxError
 │   ├── tensor/          # shape, dtype, storage, ops
 │   ├── gguf/            # GGUF container parser

@@ -23,7 +23,7 @@ This matrix is the roadmap to full Odyssey compatibility. It does **not** author
 | Attention (causal / GQA) | ✓ | `layers::Attention` | Spec GQA/MHA; **validated vs Odyssey** (`validate_attention`, tol `1e-3`) |
 | Residual pre-norm block | ✗ | — | Phase 13 (helpers land with decoder) |
 | Final norm + LM head | ✗ | — | Phase 13 |
-| KV cache | ✗ | — | Phase 12 |
+| KV cache | ✓ Partial | `cache::KvCache` | Pre-allocated `(B, H_kv, T, d)` + `Attention::forward_cached`; self-parity verified, Odyssey `validate_kv_cache.py` pending |
 | Sampling | ✗ | — | Phase 14 |
 | Full decoder forward | ✗ | — | Phase 13 |
 | Spec version negotiation | ✗ | — | Read `odyssey.spec.version` KV |
