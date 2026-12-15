@@ -21,12 +21,14 @@
 mod dequant;
 mod error;
 mod quant;
+mod quant_matvec;
 mod set;
 mod storage;
 mod tensor;
 
 pub use error::WeightsError;
 pub use quant::QuantMeta;
+pub use quant_matvec::{LinearWeight, QuantizedMatrix};
 pub use set::WeightSet;
 pub use storage::WeightStorage;
 pub use tensor::WeightTensor;

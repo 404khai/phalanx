@@ -81,21 +81,18 @@ pub(super) fn decode(kind: GgmlType, name: &str, data: &[u8], shape: Shape) -> R
         GgmlType::Q6K => {
             for block in data.chunks_exact(210) {
                 let d = fp16(&block[208..]);
+                let mut decoded = [0.0; 256];
                 for half in 0..2 {
                     let ql = &block[half * 64..][..64];
                     let qh = &block[128 + half * 32..][..32];
                     let scales = &block[192 + half * 8..][..8];
-                    for group in 0..4 {
-                        for l in 0..32 {
-                            let low = ql[l + (group % 2) * 32];
-                            let low = if group < 2 { low & 15 } else { low >> 4 };
-                            let high = (qh[l] >> (group * 2)) & 3;
-                            let q = i16::from(low | (high << 4)) - 32;
-                            let scale = i8::from_ne_bytes([scales[group * 2 + l / 16]]);
-                            values.push(d * f32::from(scale) * f32::from(q));
-                        }
-                    }
+                    let dst = &mut decoded[half * 128..][..128];
+                    decode_q6_group::<0>(ql, qh, scales, d, &mut dst[0..32]);
+                    decode_q6_group::<1>(ql, qh, scales, d, &mut dst[32..64]);
+                    decode_q6_group::<2>(ql, qh, scales, d, &mut dst[64..96]);
+                    decode_q6_group::<3>(ql, qh, scales, d, &mut dst[96..128]);
                 }
+                values.extend_from_slice(&decoded);
             }
         }
         _ => unreachable!("only supported formats are dispatched"),
@@ -103,11 +100,32 @@ pub(super) fn decode(kind: GgmlType, name: &str, data: &[u8], shape: Shape) -> R
     Tensor::from_vec(values, shape)
 }
 
-fn fp16(bytes: &[u8]) -> f32 {
+fn decode_q6_group<const GROUP: usize>(
+    ql: &[u8],
+    qh: &[u8],
+    scales: &[u8],
+    d: f32,
+    dst: &mut [f32],
+) {
+    for sub in 0..2 {
+        let scale = i8::from_ne_bytes([scales[GROUP * 2 + sub]]);
+        let ds = d * f32::from(scale);
+        let low = &ql[(GROUP % 2) * 32 + sub * 16..][..16];
+        let high = &qh[sub * 16..][..16];
+        let dst = &mut dst[sub * 16..][..16];
+        for ((dst, &low), &high) in dst.iter_mut().zip(low).zip(high) {
+            let low = if GROUP < 2 { low & 15 } else { low >> 4 };
+            let q = i16::from(low | (((high >> (GROUP * 2)) & 3) << 4)) - 32;
+            *dst = ds * f32::from(q);
+        }
+    }
+}
+
+pub(super) fn fp16(bytes: &[u8]) -> f32 {
     f16::from_le_bytes([bytes[0], bytes[1]]).to_f32()
 }
 
-fn scale_min(scales: &[u8], group: usize) -> (u8, u8) {
+pub(super) fn scale_min(scales: &[u8], group: usize) -> (u8, u8) {
     if group < 4 {
         (scales[group] & 63, scales[group + 4] & 63)
     } else {

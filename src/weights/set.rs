@@ -12,11 +12,13 @@
 //! Parsing from the mapped bytes avoids a second full-file read.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use tracing::debug;
 
 use super::error::WeightsError;
 use super::quant::QuantMeta;
+use super::quant_matvec::{LinearWeight, QuantizedMatrix};
 use super::storage::WeightStorage;
 use super::tensor::WeightTensor;
 use crate::errors::Result;
@@ -26,7 +28,7 @@ use crate::gguf::{GgufFile, TensorInfo};
 #[derive(Debug)]
 pub struct WeightSet {
     gguf: GgufFile,
-    storage: WeightStorage,
+    storage: Arc<WeightStorage>,
 }
 
 impl WeightSet {
@@ -53,7 +55,10 @@ impl WeightSet {
 
     fn from_storage(storage: WeightStorage) -> Result<Self> {
         let gguf = GgufFile::from_bytes(storage.as_slice())?;
-        let set = Self { gguf, storage };
+        let set = Self {
+            gguf,
+            storage: Arc::new(storage),
+        };
         set.validate_all_tensors()?;
         debug!(
             tensors = set.gguf.header.tensor_count,
@@ -95,6 +100,64 @@ impl WeightSet {
                 name: name.to_owned(),
             })?;
         self.tensor_from_info(info)
+    }
+
+    /// Retain a tensor's original backing storage without copying its payload.
+    ///
+    /// # Errors
+    /// Returns an error for missing tensors, invalid dimensions or unsupported layouts.
+    pub fn to_quantized_matrix(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<QuantizedMatrix> {
+        let view = self.tensor(name)?;
+        if view.info.dimensions.as_slice() != [cols as u64, rows as u64] {
+            return Err(crate::tensor::TensorError::ShapeMismatch {
+                expected: format!("[{cols}, {rows}]"),
+                got: format!("{:?}", view.info.dimensions),
+            }
+            .into());
+        }
+        let start = usize::try_from(view.absolute_offset)
+            .map_err(|_| WeightsError::InvalidElementCount { name: name.into() })?;
+        let end = start
+            .checked_add(view.data.len())
+            .ok_or_else(|| WeightsError::InvalidElementCount { name: name.into() })?;
+        QuantizedMatrix::from_storage(
+            rows,
+            cols,
+            view.ggml_type(),
+            Arc::clone(&self.storage),
+            start..end,
+        )
+    }
+
+    /// Load a linear weight, retaining supported quantized payloads without copying.
+    ///
+    /// # Errors
+    /// Returns an error for missing tensors, incompatible dimensions or invalid payloads.
+    pub fn to_linear_weight(&self, name: &str, rows: usize, cols: usize) -> Result<LinearWeight> {
+        let view = self.tensor(name)?;
+        if view.info.dimensions.as_slice() == [cols as u64, rows as u64]
+            && matches!(
+                view.ggml_type(),
+                crate::gguf::GgmlType::Q8_0
+                    | crate::gguf::GgmlType::Q4_0
+                    | crate::gguf::GgmlType::Q4K
+                    | crate::gguf::GgmlType::Q6K
+            )
+            && cols
+                % usize::try_from(QuantMeta::for_type(view.ggml_type())?.block_size)
+                    .map_err(|_| WeightsError::InvalidElementCount { name: name.into() })?
+                == 0
+        {
+            return Ok(LinearWeight::Quantized(
+                self.to_quantized_matrix(name, rows, cols)?,
+            ));
+        }
+        view.to_linear_weight(rows, cols)
     }
 
     /// Iterate all tensors as payload views.
@@ -287,5 +350,50 @@ mod tests {
             err,
             crate::PhalanxError::Weights(WeightsError::OutOfBounds { .. })
         ));
+    }
+
+    #[test]
+    fn quantized_matrix_retains_mmap_after_set_drop() {
+        let header = GgufBuilder::new()
+            .tensor(TensorInfo {
+                name: "weight".into(),
+                dimensions: vec![32, 2],
+                ggml_type: GgmlType::Q8_0,
+                offset: 0,
+            })
+            .build();
+        let mut bytes = header;
+        bytes.resize(
+            usize::try_from(align_offset(bytes.len() as u64, DEFAULT_ALIGNMENT)).unwrap(),
+            0,
+        );
+        for _ in 0..2 {
+            bytes.extend_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+            bytes.extend_from_slice(&[1; 32]);
+        }
+        let path =
+            std::env::temp_dir().join(format!("phalanx-quant-mmap-{}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let matrix = {
+            let set = WeightSet::open_mmap(&path).unwrap();
+            assert!(set.is_mapped());
+            match set.to_linear_weight("weight", 2, 32).unwrap() {
+                LinearWeight::Quantized(matrix) => matrix,
+                LinearWeight::Dense(_) => panic!("expected quantized matrix"),
+            }
+        };
+        let mut out = [0.0; 2];
+        matrix.matvec_into(&[1.0; 32], &mut out).unwrap();
+        assert_eq!(out, [32.0; 2]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dense_linear_fallback_handles_orientation() {
+        let set = WeightSet::from_bytes(fixture_f32_matrix()).unwrap();
+        match set.to_linear_weight("weight", 2, 2).unwrap() {
+            LinearWeight::Dense(tensor) => assert_eq!(tensor.as_slice(), &[1.0, 2.0, 3.0, 4.0]),
+            LinearWeight::Quantized(_) => panic!("expected dense matrix"),
+        }
     }
 }
