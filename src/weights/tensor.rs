@@ -5,6 +5,7 @@ use half::f16;
 use super::dequant;
 use super::error::WeightsError;
 use super::quant::QuantMeta;
+use super::quant_matvec::{LinearWeight, QuantizedMatrix};
 use crate::errors::Result;
 use crate::gguf::{GgmlType, TensorInfo};
 use crate::tensor::{Shape, Tensor};
@@ -23,6 +24,60 @@ pub struct WeightTensor<'a> {
 }
 
 impl WeightTensor<'_> {
+    /// Construct a quantized matrix by copying this borrowed view.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported types, dimensions, or payloads.
+    pub fn to_quantized_matrix(&self, rows: usize, cols: usize) -> Result<QuantizedMatrix> {
+        if self.info.dimensions.as_slice() != [cols as u64, rows as u64] {
+            return Err(crate::tensor::TensorError::ShapeMismatch {
+                expected: format!("[{cols}, {rows}]"),
+                got: format!("{:?}", self.info.dimensions),
+            }
+            .into());
+        }
+        QuantizedMatrix::new(rows, cols, self.ggml_type(), self.data.to_vec())
+    }
+
+    /// Load a row-major linear weight, retaining supported quantized payloads.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible dimensions or invalid payloads.
+    pub fn to_linear_weight(&self, rows: usize, cols: usize) -> Result<LinearWeight> {
+        let dims = self.info.dimensions.as_slice();
+        if dims == [cols as u64, rows as u64] {
+            if matches!(
+                self.ggml_type(),
+                GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4K | GgmlType::Q6K
+            ) && cols
+                % usize::try_from(QuantMeta::for_type(self.ggml_type())?.block_size).map_err(
+                    |_| WeightsError::InvalidElementCount {
+                        name: self.name().into(),
+                    },
+                )?
+                == 0
+            {
+                return Ok(LinearWeight::Quantized(
+                    self.to_quantized_matrix(rows, cols)?,
+                ));
+            }
+            return Ok(LinearWeight::Dense(
+                self.to_f32_tensor()?.into_shape([rows, cols])?,
+            ));
+        }
+        if dims == [rows as u64, cols as u64] {
+            return Ok(LinearWeight::Dense(
+                self.to_f32_tensor()?
+                    .into_shape([cols, rows])?
+                    .transpose()?,
+            ));
+        }
+        Err(crate::tensor::TensorError::ShapeMismatch {
+            expected: format!("[{cols}, {rows}] or [{rows}, {cols}]"),
+            got: format!("{dims:?}"),
+        }
+        .into())
+    }
     /// Tensor name shortcut.
     #[must_use]
     pub fn name(&self) -> &str {
