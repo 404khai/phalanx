@@ -84,11 +84,29 @@ impl TransformerBlock {
         rope: Option<&Rope>,
         cache: &mut LayerKvCache,
     ) -> Result<Tensor> {
+        self.forward_cached_with_scratch(
+            input,
+            rope,
+            cache,
+            &mut crate::generation::DecodeScratch::default(),
+        )
+    }
+
+    pub(crate) fn forward_cached_with_scratch(
+        &self,
+        input: &Tensor,
+        rope: Option<&Rope>,
+        cache: &mut LayerKvCache,
+        scratch: &mut crate::generation::DecodeScratch,
+    ) -> Result<Tensor> {
         let old_len = cache.seq_len();
         let result = (|| {
-            let attn =
-                self.attention
-                    .forward_cached(&self.attention_norm.forward(input)?, rope, cache)?;
+            let attn = self.attention.forward_cached_with_scratch(
+                &self.attention_norm.forward(input)?,
+                rope,
+                cache,
+                scratch,
+            )?;
             let hidden = input.add(&attn)?;
             hidden.add(&self.ffn.forward(&self.ffn_norm.forward(&hidden)?)?)
         })();

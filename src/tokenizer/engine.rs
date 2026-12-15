@@ -326,30 +326,7 @@ impl Tokenizer {
     pub fn decode_with_options(&self, ids: &[u32], options: DecodeOptions) -> Result<String> {
         let mut bytes = Vec::new();
         for &id in ids {
-            if options.skip_special && self.special.contains(id) {
-                continue;
-            }
-            let token_type = self.vocab.token_type(id);
-            if options.skip_control && token_type.is_skippable_on_decode() {
-                continue;
-            }
-            let piece = self.vocab.piece(id)?;
-            if self.model == TokenizerModel::Gpt2
-                && !self.special.contains(id)
-                && !token_type.is_skippable_on_decode()
-            {
-                for ch in piece.chars() {
-                    bytes.push(char_to_byte(ch).ok_or_else(|| {
-                        TokenizerError::InvalidArtifact {
-                            reason: format!("invalid byte alphabet character {ch:?}"),
-                        }
-                    })?);
-                }
-            } else if self.model == TokenizerModel::Gpt2 {
-                bytes.extend_from_slice(piece.as_bytes());
-            } else {
-                bytes.extend_from_slice(&piece_to_bytes(piece));
-            }
+            self.decode_token_bytes(id, options, &mut bytes)?;
         }
 
         String::from_utf8(bytes).map_err(|err| {
@@ -358,6 +335,43 @@ impl Tokenizer {
             }
             .into()
         })
+    }
+
+    /// Append the decoded bytes of one token using the same rules as batch decoding.
+    ///
+    /// # Errors
+    /// Returns an error for an unknown token or invalid byte alphabet.
+    pub fn decode_token_bytes(
+        &self,
+        id: u32,
+        options: DecodeOptions,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if options.skip_special && self.special.contains(id) {
+            return Ok(());
+        }
+        let token_type = self.vocab.token_type(id);
+        if options.skip_control && token_type.is_skippable_on_decode() {
+            return Ok(());
+        }
+        let piece = self.vocab.piece(id)?;
+        if self.model == TokenizerModel::Gpt2
+            && !self.special.contains(id)
+            && !token_type.is_skippable_on_decode()
+        {
+            for ch in piece.chars() {
+                out.push(
+                    char_to_byte(ch).ok_or_else(|| TokenizerError::InvalidArtifact {
+                        reason: format!("invalid byte alphabet character {ch:?}"),
+                    })?,
+                );
+            }
+        } else if self.model == TokenizerModel::Gpt2 {
+            out.extend_from_slice(piece.as_bytes());
+        } else {
+            out.extend_from_slice(&piece_to_bytes(piece));
+        }
+        Ok(())
     }
 
     /// Decode a single id to its vocabulary piece (no ▁ rewriting).

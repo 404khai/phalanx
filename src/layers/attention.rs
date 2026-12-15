@@ -283,10 +283,9 @@ impl Attention {
             .into());
         };
 
-        let flat = input.reshape([batch * seq, self.hidden_size])?;
-        let q = linear(&flat, &self.w_q)?; // [B*S, H*d]
-        let k = linear(&flat, &self.w_k)?;
-        let v = linear(&flat, &self.w_v)?;
+        let q = linear(input, &self.w_q)?; // [B*S, H*d]
+        let k = linear(input, &self.w_k)?;
+        let v = linear(input, &self.w_v)?;
 
         let mut q_heads = reshape_heads(q.as_slice(), batch, seq, self.num_heads, self.head_dim);
         let mut k_heads = reshape_heads(k.as_slice(), batch, seq, self.num_kv_heads, self.head_dim);
@@ -380,6 +379,26 @@ impl Attention {
         rope: Option<&Rope>,
         cache: &mut LayerKvCache,
     ) -> Result<Tensor> {
+        self.forward_cached_with_scratch(
+            input,
+            rope,
+            cache,
+            &mut crate::generation::DecodeScratch::default(),
+        )
+    }
+
+    /// Apply cached attention, reusing temporary score buffers.
+    ///
+    /// # Errors
+    /// Returns the same validation and execution errors as [`Self::forward_cached`].
+    #[allow(clippy::too_many_lines)]
+    pub fn forward_cached_with_scratch(
+        &self,
+        input: &Tensor,
+        rope: Option<&Rope>,
+        cache: &mut LayerKvCache,
+        scratch: &mut crate::generation::DecodeScratch,
+    ) -> Result<Tensor> {
         let shape = input.shape().as_slice();
         if shape.len() < 2 {
             return Err(LayersError::InvalidActivationShape {
@@ -436,18 +455,35 @@ impl Attention {
         cache.check_capacity(seq)?;
         let past_len = cache.seq_len();
 
-        let flat = input.reshape([batch * seq, self.hidden_size])?;
-        let q = linear(&flat, &self.w_q)?;
-        let k = linear(&flat, &self.w_k)?;
-        let v = linear(&flat, &self.w_v)?;
+        let mut q = linear(input, &self.w_q)?;
+        let mut k = linear(input, &self.w_k)?;
+        let v = linear(input, &self.w_v)?;
 
-        let mut q_heads = reshape_heads(q.as_slice(), batch, seq, self.num_heads, self.head_dim);
-        let mut k_heads = reshape_heads(k.as_slice(), batch, seq, self.num_kv_heads, self.head_dim);
-        let v_heads = reshape_heads(v.as_slice(), batch, seq, self.num_kv_heads, self.head_dim);
+        let mut q_buf;
+        let mut k_buf;
+        let v_buf;
+        let q_heads = if batch == 1 && seq == 1 {
+            q.as_mut_slice()
+        } else {
+            q_buf = reshape_heads(q.as_slice(), batch, seq, self.num_heads, self.head_dim);
+            &mut q_buf
+        };
+        let k_heads = if batch == 1 && seq == 1 {
+            k.as_mut_slice()
+        } else {
+            k_buf = reshape_heads(k.as_slice(), batch, seq, self.num_kv_heads, self.head_dim);
+            &mut k_buf
+        };
+        let v_heads = if batch == 1 && seq == 1 {
+            v.as_slice()
+        } else {
+            v_buf = reshape_heads(v.as_slice(), batch, seq, self.num_kv_heads, self.head_dim);
+            &v_buf
+        };
 
         if let Some(rope) = rope {
             apply_rope_batched(
-                &mut q_heads,
+                q_heads,
                 rope,
                 batch,
                 seq,
@@ -456,7 +492,7 @@ impl Attention {
                 past_len,
             )?;
             apply_rope_batched(
-                &mut k_heads,
+                k_heads,
                 rope,
                 batch,
                 seq,
@@ -466,12 +502,12 @@ impl Attention {
             )?;
         }
 
-        cache.append_raw(&k_heads, &v_heads, seq)?;
+        cache.append_raw(k_heads, v_heads, seq)?;
 
         #[allow(clippy::cast_precision_loss)]
         let scale = 1.0f64 / (self.head_dim as f64).sqrt();
         let ctx = attention_sdpa_cached(
-            &q_heads,
+            q_heads,
             cache,
             batch,
             self.num_heads,
@@ -479,9 +515,14 @@ impl Attention {
             past_len,
             self.head_dim,
             scale,
+            scratch,
         );
 
-        let merged = merge_heads(&ctx, batch, self.num_heads, seq, self.head_dim);
+        let merged = if batch == 1 && seq == 1 {
+            ctx
+        } else {
+            merge_heads(&ctx, batch, self.num_heads, seq, self.head_dim)
+        };
         let merged_t = Tensor::from_vec(
             merged,
             Shape::new([batch * seq, self.num_heads * self.head_dim])?,
@@ -492,9 +533,26 @@ impl Attention {
 }
 
 /// `nn.Linear`-style product: `x @ Wᵀ` for `W` shaped `[out, in]`.
+#[allow(clippy::cast_possible_truncation)]
 fn linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
-    let weight_t = weight.transpose()?;
-    x.matmul(&weight_t)
+    let k = weight.shape().as_slice()[1];
+    let n = weight.shape().as_slice()[0];
+    let shape = x.shape().as_slice();
+    let m = shape[..shape.len() - 1].iter().product();
+    let mut out = vec![0.0; m * n];
+    if k == 0 || n == 0 {
+        return Tensor::from_vec(out, Shape::new([m, n])?);
+    }
+    for (row, dst) in x.as_slice().chunks_exact(k).zip(out.chunks_exact_mut(n)) {
+        for (weights, value) in weight.as_slice().chunks_exact(k).zip(dst) {
+            *value = row
+                .iter()
+                .zip(weights)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum::<f64>() as f32;
+        }
+    }
+    Tensor::from_vec(out, Shape::new([m, n])?)
 }
 
 /// Row-major `[B*S, H*d]` → `[B, H, S, d]` flat buffer.
@@ -573,32 +631,17 @@ fn apply_rope_batched(
     head_dim: usize,
     position_offset: usize,
 ) -> Result<()> {
-    // Phalanx Rope expects [seq, heads, head_dim] per batch item.
-    for b in 0..batch {
-        let mut seq_major = vec![0.0f32; seq * num_heads * head_dim];
-        for h in 0..num_heads {
-            for s in 0..seq {
-                for d in 0..head_dim {
-                    let src = ((b * num_heads + h) * seq + s) * head_dim + d;
-                    let dst = (s * num_heads + h) * head_dim + d;
-                    seq_major[dst] = heads[src];
-                }
-            }
+    if head_dim != rope.head_dim() {
+        return Err(LayersError::InvalidActivationShape {
+            op: "rope",
+            reason: format!(
+                "last dim {head_dim} != configured head_dim {}",
+                rope.head_dim()
+            ),
         }
-        let t = Tensor::from_vec(seq_major, Shape::new([seq, num_heads, head_dim])?)?;
-        let rotated = rope.forward(&t, position_offset)?;
-        let r = rotated.as_slice();
-        for h in 0..num_heads {
-            for s in 0..seq {
-                for d in 0..head_dim {
-                    let src = (s * num_heads + h) * head_dim + d;
-                    let dst = ((b * num_heads + h) * seq + s) * head_dim + d;
-                    heads[dst] = r[src];
-                }
-            }
-        }
+        .into());
     }
-    Ok(())
+    rope.apply_heads_inplace(heads, batch, num_heads, seq, position_offset)
 }
 
 #[allow(
@@ -619,6 +662,7 @@ fn attention_sdpa(
     let mut out = vec![0.0f32; batch * heads * seq * head_dim];
     let mut scores = vec![0.0f32; seq * seq];
     let mut weights = vec![0.0f32; seq * seq];
+    let mut accum = vec![0.0f64; head_dim];
 
     for b in 0..batch {
         for h in 0..heads {
@@ -676,13 +720,15 @@ fn attention_sdpa(
 
             // context[s] = Σ_t weights[s,t] * v[t]
             for s in 0..seq {
-                for d in 0..head_dim {
-                    let mut acc = 0.0f64;
-                    for t in 0..seq {
-                        acc += f64::from(weights[s * seq + t])
+                accum.fill(0.0);
+                for t in 0..seq {
+                    for d in 0..head_dim {
+                        accum[d] += f64::from(weights[s * seq + t])
                             * f64::from(v[v_base + t * head_dim + d]);
                     }
-                    out[q_base + s * head_dim + d] = acc as f32;
+                }
+                for d in 0..head_dim {
+                    out[q_base + s * head_dim + d] = accum[d] as f32;
                 }
             }
         }
@@ -704,12 +750,17 @@ fn attention_sdpa_cached(
     past_len: usize,
     head_dim: usize,
     scale: f64,
+    scratch: &mut crate::generation::DecodeScratch,
 ) -> Vec<f32> {
     let total_len = cache.seq_len();
     let groups = heads / cache.num_kv_heads();
     let mut out = vec![0.0f32; batch * heads * q_seq * head_dim];
-    let mut scores = vec![0.0f32; total_len];
-    let mut weights = vec![0.0f32; total_len];
+    scratch.scores.resize(total_len, 0.0);
+    scratch.weights.resize(total_len, 0.0);
+    scratch.accum.resize(head_dim, 0.0);
+    let scores = &mut scratch.scores;
+    let weights = &mut scratch.weights;
+    let accum = &mut scratch.accum;
 
     for b in 0..batch {
         for h in 0..heads {
@@ -770,12 +821,14 @@ fn attention_sdpa_cached(
                 }
 
                 // context[s] = Σ_{t < max_key} weights[t] * v[t]
-                for d in 0..head_dim {
-                    let mut acc = 0.0f64;
-                    for t in 0..max_key {
-                        acc += f64::from(weights[t]) * f64::from(v_slice[t * head_dim + d]);
+                accum.fill(0.0);
+                for t in 0..max_key {
+                    for d in 0..head_dim {
+                        accum[d] += f64::from(weights[t]) * f64::from(v_slice[t * head_dim + d]);
                     }
-                    out[q_base + s * head_dim + d] = acc as f32;
+                }
+                for d in 0..head_dim {
+                    out[q_base + s * head_dim + d] = accum[d] as f32;
                 }
             }
         }
@@ -1233,12 +1286,50 @@ mod tests {
         cache.append(&k, &v).unwrap();
 
         let q = vec![1.0f32, 0.0];
-        let out = attention_sdpa_cached(&q, &cache, 1, 1, 1, 1, 2, 1.0);
+        let out = attention_sdpa_cached(
+            &q,
+            &cache,
+            1,
+            1,
+            1,
+            1,
+            2,
+            1.0,
+            &mut crate::generation::DecodeScratch::default(),
+        );
         assert!(
             out.iter().all(|v| v.is_finite()),
             "expected finite output, got {out:?}"
         );
         assert!((out[0] - 3.0).abs() < 1e-6);
         assert!((out[1] - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scratch_reuse_matches_cached_and_full_attention() {
+        let attn = toy_attn(4, 2, 8);
+        let rope = toy_rope(8, 16);
+        let input = Tensor::from_vec(
+            (0..160_u16).map(|i| (f32::from(i) * 0.031).sin()).collect(),
+            Shape::new([1, 5, 32]).unwrap(),
+        )
+        .unwrap();
+        let full = attn.forward(&input, Some(&rope), 0).unwrap();
+        let mut cache = LayerKvCache::new(1, 2, 16, 8).unwrap();
+        let mut scratch = crate::generation::DecodeScratch::default();
+        for pos in 0..5 {
+            let part = slice_seq_3d(&input, pos, 1);
+            let actual = attn
+                .forward_cached_with_scratch(&part, Some(&rope), &mut cache, &mut scratch)
+                .unwrap();
+            let expected = slice_seq_3d(&full, pos, 1);
+            let max = actual
+                .as_slice()
+                .iter()
+                .zip(expected.as_slice())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max < 1e-6, "position {pos}, error {max}");
+        }
     }
 }

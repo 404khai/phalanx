@@ -1,6 +1,14 @@
 //! Incremental, single-sequence generation.
 
-use crate::{EncodeOptions, KvCache, LlamaModel, PhalanxError, Sampler, Tokenizer};
+use crate::{DecodeOptions, EncodeOptions, KvCache, LlamaModel, PhalanxError, Sampler, Tokenizer};
+
+/// Reusable temporary buffers for cached attention.
+#[derive(Debug, Default)]
+pub struct DecodeScratch {
+    pub(crate) scores: Vec<f32>,
+    pub(crate) weights: Vec<f32>,
+    pub(crate) accum: Vec<f64>,
+}
 
 /// Controls the length and stop conditions of a generation.
 #[derive(Debug, Clone)]
@@ -81,7 +89,8 @@ pub struct GenerationSession<'a> {
     history: Vec<u32>,
     generated: Vec<u32>,
     logits: Vec<f32>,
-    emitted: usize,
+    decoder: StreamingDecoder,
+    scratch: DecodeScratch,
     done: bool,
 }
 
@@ -113,9 +122,8 @@ impl<'a> GenerationSession<'a> {
                 capacity,
             });
         }
-        let output = model.forward_cached(&history, 1, history.len(), &mut cache)?;
-        let vocab = output.shape().as_slice()[2];
-        let logits = output.as_slice()[output.as_slice().len() - vocab..].to_vec();
+        let output = model.forward_cached_last(&history, 1, history.len(), &mut cache)?;
+        let logits = output.as_slice().to_vec();
         Ok(Self {
             model,
             tokenizer,
@@ -125,7 +133,8 @@ impl<'a> GenerationSession<'a> {
             history,
             generated: Vec::new(),
             logits,
-            emitted: 0,
+            decoder: StreamingDecoder::default(),
+            scratch: DecodeScratch::default(),
             done: false,
         })
     }
@@ -157,7 +166,13 @@ impl<'a> GenerationSession<'a> {
                     capacity,
                 });
             }
-            let output = self.model.forward_cached(&[last], 1, 1, &mut self.cache)?;
+            let output = self.model.forward_cached_with_scratch(
+                &[last],
+                1,
+                1,
+                &mut self.cache,
+                &mut self.scratch,
+            )?;
             self.logits = output.as_slice().to_vec();
         }
         let token = self
@@ -175,14 +190,9 @@ impl<'a> GenerationSession<'a> {
         } else {
             None
         };
-        let (text, reason) = decode_step(
-            self.tokenizer,
-            &self.generated,
-            &self.config.stop_strings,
-            self.emitted,
-            reason,
-        )?;
-        self.emitted += text.len();
+        let (text, reason) =
+            self.decoder
+                .decode_step(self.tokenizer, token, &self.config.stop_strings, reason)?;
         self.done = reason.is_some();
         Ok(Some(GenerationStep {
             token,
@@ -192,50 +202,85 @@ impl<'a> GenerationSession<'a> {
     }
 }
 
-fn decode_step(
-    tokenizer: &Tokenizer,
-    generated: &[u32],
-    stop_strings: &[String],
-    emitted: usize,
-    mut reason: Option<StopReason>,
-) -> Result<(String, Option<StopReason>), GenerationError> {
-    let display_len = if matches!(reason, Some(StopReason::Eos | StopReason::Token(_))) {
-        generated.len() - 1
-    } else {
-        generated.len()
-    };
-    let decoded = match tokenizer.decode(&generated[..display_len]) {
-        Ok(text) => text,
-        Err(err)
-            if reason.is_none()
-                && matches!(
-                    err,
-                    PhalanxError::Tokenizer(crate::TokenizerError::InvalidUtf8 { .. })
-                ) =>
-        {
-            return Ok((String::new(), None));
+#[derive(Default)]
+struct StreamingDecoder {
+    pending_bytes: Vec<u8>,
+    holdback_text: String,
+    invalid_utf8: Option<String>,
+}
+
+impl StreamingDecoder {
+    fn decode_step(
+        &mut self,
+        tokenizer: &Tokenizer,
+        token: u32,
+        stop_strings: &[String],
+        mut reason: Option<StopReason>,
+    ) -> Result<(String, Option<StopReason>), GenerationError> {
+        if !matches!(reason, Some(StopReason::Eos | StopReason::Token(_))) {
+            tokenizer.decode_token_bytes(
+                token,
+                DecodeOptions::default(),
+                &mut self.pending_bytes,
+            )?;
         }
-        Err(err) => return Err(err.into()),
-    };
-    let mut end = decoded.len();
-    if let Some((pos, stop)) = stop_strings
-        .iter()
-        .filter_map(|s| decoded.find(s).map(|pos| (pos, s)))
-        .min_by_key(|(pos, _)| *pos)
-    {
-        end = pos;
-        reason = Some(StopReason::Text(stop.clone()));
-    } else if reason.is_none() {
-        for stop in stop_strings {
-            for (i, _) in stop.char_indices().skip(1) {
-                if decoded.ends_with(&stop[..i]) {
-                    end = end.min(decoded.len() - i);
+        if self.invalid_utf8.is_none() {
+            match std::str::from_utf8(&self.pending_bytes) {
+                Ok(text) => {
+                    self.holdback_text.push_str(text);
+                    self.pending_bytes.clear();
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    self.holdback_text.push_str(
+                        std::str::from_utf8(&self.pending_bytes[..valid])
+                            .expect("valid UTF-8 prefix"),
+                    );
+                    self.pending_bytes.drain(..valid);
+                    if err.error_len().is_some() {
+                        self.invalid_utf8 = Some(err.to_string());
+                        self.pending_bytes.clear();
+                    }
+                }
+            }
+        } else {
+            self.pending_bytes.clear();
+        }
+        if self.invalid_utf8.is_some() || !self.pending_bytes.is_empty() {
+            if reason.is_none() {
+                return Ok((String::new(), None));
+            }
+            let detail = self
+                .invalid_utf8
+                .clone()
+                .unwrap_or_else(|| "incomplete UTF-8 sequence".into());
+            return Err(PhalanxError::Tokenizer(crate::TokenizerError::InvalidUtf8 {
+                reason: detail,
+            })
+            .into());
+        }
+        let decoded = &self.holdback_text;
+        let mut end = decoded.len();
+        if let Some((pos, stop)) = stop_strings
+            .iter()
+            .filter_map(|s| decoded.find(s).map(|pos| (pos, s)))
+            .min_by_key(|(pos, _)| *pos)
+        {
+            end = pos;
+            reason = Some(StopReason::Text(stop.clone()));
+        } else if reason.is_none() {
+            for stop in stop_strings {
+                for (i, _) in stop.char_indices().skip(1) {
+                    if decoded.ends_with(&stop[..i]) {
+                        end = end.min(decoded.len() - i);
+                    }
                 }
             }
         }
+        let text = decoded[..end].to_owned();
+        self.holdback_text.drain(..end);
+        Ok((text, reason))
     }
-    let text = decoded[emitted..end].to_owned();
-    Ok((text, reason))
 }
 
 #[cfg(test)]
@@ -261,27 +306,100 @@ mod tests {
             vec![],
         );
         let stops = vec!["éxy".to_owned()];
+        let mut decoder = StreamingDecoder::default();
         assert_eq!(
-            decode_step(&tokenizer, &[0], &stops, 0, None).unwrap().0,
+            decoder.decode_step(&tokenizer, 0, &stops, None).unwrap().0,
             ""
         );
         assert_eq!(
-            decode_step(&tokenizer, &[0, 1], &stops, 0, None).unwrap().0,
+            decoder.decode_step(&tokenizer, 1, &stops, None).unwrap().0,
             ""
         );
         assert_eq!(
-            decode_step(&tokenizer, &[0, 1, 2], &stops, 0, None)
-                .unwrap()
-                .0,
+            decoder.decode_step(&tokenizer, 2, &stops, None).unwrap().0,
             ""
         );
-        let (text, reason) = decode_step(&tokenizer, &[0, 1, 2, 3], &stops, 0, None).unwrap();
+        let (text, reason) = decoder.decode_step(&tokenizer, 3, &stops, None).unwrap();
         assert_eq!(text, "");
         assert_eq!(reason, Some(StopReason::Text("éxy".into())));
+        let mut decoder = StreamingDecoder::default();
+        assert_eq!(decoder.decode_step(&tokenizer, 0, &[], None).unwrap().0, "");
         assert_eq!(
-            decode_step(&tokenizer, &[0, 1], &[], 0, None).unwrap().0,
+            decoder.decode_step(&tokenizer, 1, &[], None).unwrap().0,
             "é"
         );
-        assert!(decode_step(&tokenizer, &[0], &[], 0, Some(StopReason::Limit)).is_err());
+        assert!(
+            StreamingDecoder::default()
+                .decode_step(&tokenizer, 0, &[], Some(StopReason::Limit))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn streaming_matches_batch_for_all_tokenizer_models_and_stop_boundaries() {
+        for (model, pieces) in [
+            (
+                TokenizerModel::Llama,
+                vec!["a", "b", "▁", "<0xC3>", "<0xA9>"],
+            ),
+            (TokenizerModel::Gpt2, vec!["a", "b", "Ġ", "Ã", "©"]),
+        ] {
+            let tokenizer = Tokenizer::from_parts(
+                model,
+                Vocabulary::new(pieces.into_iter().map(str::to_owned).collect(), None, None)
+                    .unwrap(),
+                SpecialTokens::default(),
+                vec![],
+            );
+            let ids = [0, 1, 2, 3, 4, 0, 1];
+            let expected = tokenizer.decode(&ids).unwrap();
+            let mut decoder = StreamingDecoder::default();
+            let mut actual = String::new();
+            for (i, &id) in ids.iter().enumerate() {
+                let reason = (i + 1 == ids.len()).then_some(StopReason::Limit);
+                actual.push_str(&decoder.decode_step(&tokenizer, id, &[], reason).unwrap().0);
+            }
+            assert_eq!(actual, expected);
+        }
+        let tokenizer = Tokenizer::from_parts(
+            TokenizerModel::Llama,
+            Vocabulary::new(
+                vec!["a".into(), "b".into(), "c".into(), "<0xC3>".into()],
+                None,
+                None,
+            )
+            .unwrap(),
+            SpecialTokens::default(),
+            vec![],
+        );
+        let mut decoder = StreamingDecoder::default();
+        let stops = vec!["abc".into(), "bc".into()];
+        assert_eq!(
+            decoder.decode_step(&tokenizer, 0, &stops, None).unwrap().0,
+            ""
+        );
+        assert_eq!(
+            decoder.decode_step(&tokenizer, 1, &stops, None).unwrap().0,
+            ""
+        );
+        assert_eq!(
+            decoder.decode_step(&tokenizer, 2, &stops, None).unwrap(),
+            (String::new(), Some(StopReason::Text("abc".into())))
+        );
+        let mut decoder = StreamingDecoder::default();
+        decoder.decode_step(&tokenizer, 0, &stops, None).unwrap();
+        assert_eq!(
+            decoder
+                .decode_step(&tokenizer, 2, &stops, Some(StopReason::Token(2)))
+                .unwrap(),
+            ("a".into(), Some(StopReason::Token(2)))
+        );
+        let mut decoder = StreamingDecoder::default();
+        decoder.decode_step(&tokenizer, 3, &[], None).unwrap();
+        assert!(
+            decoder
+                .decode_step(&tokenizer, 0, &[], Some(StopReason::Eos))
+                .is_err()
+        );
     }
 }
