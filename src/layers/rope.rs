@@ -299,6 +299,38 @@ impl Rope {
         }
     }
 
+    pub(crate) fn apply_heads_inplace(
+        &self,
+        heads: &mut [f32],
+        batch: usize,
+        num_heads: usize,
+        seq: usize,
+        position_offset: usize,
+    ) -> Result<()> {
+        let len = batch
+            .checked_mul(num_heads)
+            .and_then(|n| n.checked_mul(seq))
+            .and_then(|n| n.checked_mul(self.head_dim));
+        if len != Some(heads.len()) {
+            return Err(LayersError::InvalidActivationShape {
+                op: "rope",
+                reason: "head buffer length does not match dimensions".into(),
+            }
+            .into());
+        }
+        self.validate_positions(position_offset, seq)?;
+        for bh in 0..batch * num_heads {
+            for s in 0..seq {
+                let start = (bh * seq + s) * self.head_dim;
+                self.rotate_inplace(
+                    &mut heads[start..start + self.head_dim],
+                    position_offset + s,
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn validate_head_dim(&self, dim: usize) -> Result<()> {
         if dim != self.head_dim {
             return Err(LayersError::InvalidActivationShape {
@@ -414,6 +446,46 @@ mod tests {
         for (a, b) in x.as_slice().iter().zip(y.as_slice()) {
             assert!((a - b).abs() < 1e-5, "{a} vs {b}");
         }
+    }
+
+    #[test]
+    fn head_major_inplace_matches_sequence_major_and_validates_first() {
+        let rope = Rope::from_config(&toy_config(8, 4, 2)).unwrap();
+        let original: Vec<f32> = (0..48_u16).map(|i| f32::from(i) / 10.0).collect();
+        let mut actual = original.clone();
+        rope.apply_heads_inplace(&mut actual, 2, 2, 3, 2).unwrap();
+        for b in 0..2 {
+            let mut seq_major = Vec::new();
+            for s in 0..3 {
+                for h in 0..2 {
+                    let start = ((b * 2 + h) * 3 + s) * 4;
+                    seq_major.extend_from_slice(&original[start..start + 4]);
+                }
+            }
+            let expected = rope
+                .forward(
+                    &Tensor::from_vec(seq_major, Shape::new([3, 2, 4]).unwrap()).unwrap(),
+                    2,
+                )
+                .unwrap();
+            for s in 0..3 {
+                for h in 0..2 {
+                    let actual_start = ((b * 2 + h) * 3 + s) * 4;
+                    let expected_start = (s * 2 + h) * 4;
+                    assert_eq!(
+                        &actual[actual_start..actual_start + 4],
+                        &expected.as_slice()[expected_start..expected_start + 4]
+                    );
+                }
+            }
+        }
+        let before = actual.clone();
+        assert!(rope.apply_heads_inplace(&mut actual, 2, 2, 3, 7).is_err());
+        assert_eq!(actual, before);
+        assert!(
+            rope.apply_heads_inplace(&mut actual, usize::MAX, 2, 3, 0)
+                .is_err()
+        );
     }
 
     #[test]

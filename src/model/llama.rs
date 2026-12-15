@@ -84,7 +84,7 @@ impl LlamaModel {
         let shape = hidden.shape().as_slice();
         let normalized = self.output_norm.forward(hidden)?;
         normalized
-            .reshape([shape[0] * shape[1], shape[2]])?
+            .into_shape([shape[0] * shape[1], shape[2]])?
             .matmul(&self.output.transpose()?)?
             .into_shape([shape[0], shape[1], self.embeddings.vocab_size()])
     }
@@ -112,6 +112,60 @@ impl LlamaModel {
         seq: usize,
         cache: &mut KvCache,
     ) -> Result<Tensor> {
+        self.forward_cached_with_scratch(
+            tokens,
+            batch,
+            seq,
+            cache,
+            &mut crate::generation::DecodeScratch::default(),
+        )
+    }
+
+    /// Compute cached logits while reusing attention scratch buffers.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::forward_cached`].
+    pub fn forward_cached_with_scratch(
+        &self,
+        tokens: &[u32],
+        batch: usize,
+        seq: usize,
+        cache: &mut KvCache,
+        scratch: &mut crate::generation::DecodeScratch,
+    ) -> Result<Tensor> {
+        self.forward_cached_impl(tokens, batch, seq, cache, scratch, false)
+    }
+
+    /// Prefill the cache and compute logits only for each batch item's last token.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::forward_cached`].
+    pub fn forward_cached_last(
+        &self,
+        tokens: &[u32],
+        batch: usize,
+        seq: usize,
+        cache: &mut KvCache,
+    ) -> Result<Tensor> {
+        self.forward_cached_impl(
+            tokens,
+            batch,
+            seq,
+            cache,
+            &mut crate::generation::DecodeScratch::default(),
+            true,
+        )
+    }
+
+    fn forward_cached_impl(
+        &self,
+        tokens: &[u32],
+        batch: usize,
+        seq: usize,
+        cache: &mut KvCache,
+        scratch: &mut crate::generation::DecodeScratch,
+        last_only: bool,
+    ) -> Result<Tensor> {
         let mut hidden = self.embed(tokens, batch, seq)?;
         let old_len = cache.seq_len();
         if cache.num_layers() != self.blocks.len() {
@@ -132,7 +186,21 @@ impl LlamaModel {
         }
         let result = (|| {
             for (i, block) in self.blocks.iter().enumerate() {
-                hidden = block.forward_cached(&hidden, Some(&self.rope), cache.layer_mut(i)?)?;
+                hidden = block.forward_cached_with_scratch(
+                    &hidden,
+                    Some(&self.rope),
+                    cache.layer_mut(i)?,
+                    scratch,
+                )?;
+            }
+            if last_only {
+                let dim = self.embeddings.embedding_length();
+                let mut last = Vec::with_capacity(batch * dim);
+                for b in 0..batch {
+                    let start = (b * seq + seq - 1) * dim;
+                    last.extend_from_slice(&hidden.as_slice()[start..start + dim]);
+                }
+                hidden = Tensor::from_vec(last, crate::Shape::new([batch, 1, dim])?)?;
             }
             self.logits(&hidden)
         })();

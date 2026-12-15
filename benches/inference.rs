@@ -4,9 +4,11 @@
 use std::hint::black_box;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
+use phalanx::generation::DecodeScratch;
 use phalanx::{
-    Attention, GgmlType, KvCache, LlamaModel, QuantMeta, Tensor, TensorInfo, WeightSet,
-    WeightTensor,
+    Attention, GenerationConfig, GenerationSession, GgmlType, KvCache, LlamaModel, QuantMeta,
+    Sampler, SamplerConfig, SpecialTokens, Tensor, TensorInfo, Tokenizer, TokenizerModel,
+    Vocabulary, WeightSet, WeightTensor,
 };
 
 fn bench_dequant(c: &mut Criterion) {
@@ -57,31 +59,38 @@ fn align(out: &mut Vec<u8>) {
 }
 
 fn decoder_fixture() -> LlamaModel {
+    model_fixture(4, 1, 8)
+}
+
+fn model_fixture(dim: u32, layers: u32, context: u32) -> LlamaModel {
+    let dim64 = u64::from(dim);
     let mut tensors = vec![
-        ("token_embd.weight".to_owned(), vec![4_u64, 5]),
-        ("output_norm.weight".to_owned(), vec![4]),
+        ("token_embd.weight".to_owned(), vec![dim64, 5]),
+        ("output_norm.weight".to_owned(), vec![dim64]),
     ];
-    for (name, dims) in [
-        ("attn_norm.weight", vec![4]),
-        ("ffn_norm.weight", vec![4]),
-        ("attn_q.weight", vec![4, 4]),
-        ("attn_k.weight", vec![4, 2]),
-        ("attn_v.weight", vec![4, 2]),
-        ("attn_output.weight", vec![4, 4]),
-        ("ffn_gate.weight", vec![4, 6]),
-        ("ffn_up.weight", vec![4, 6]),
-        ("ffn_down.weight", vec![6, 4]),
-    ] {
-        tensors.push((format!("blk.0.{name}"), dims));
+    for layer in 0..layers {
+        for (name, dims) in [
+            ("attn_norm.weight", vec![dim64]),
+            ("ffn_norm.weight", vec![dim64]),
+            ("attn_q.weight", vec![dim64, dim64]),
+            ("attn_k.weight", vec![dim64, dim64 / 2]),
+            ("attn_v.weight", vec![dim64, dim64 / 2]),
+            ("attn_output.weight", vec![dim64, dim64]),
+            ("ffn_gate.weight", vec![dim64, dim64 * 3 / 2]),
+            ("ffn_up.weight", vec![dim64, dim64 * 3 / 2]),
+            ("ffn_down.weight", vec![dim64 * 3 / 2, dim64]),
+        ] {
+            tensors.push((format!("blk.{layer}.{name}"), dims));
+        }
     }
     let metadata = [
-        ("llama.context_length", 8_u32),
-        ("llama.embedding_length", 4),
-        ("llama.feed_forward_length", 6),
-        ("llama.block_count", 1),
+        ("llama.context_length", context),
+        ("llama.embedding_length", dim),
+        ("llama.feed_forward_length", dim * 3 / 2),
+        ("llama.block_count", layers),
         ("llama.attention.head_count", 2),
         ("llama.attention.head_count_kv", 1),
-        ("llama.rope.dimension_count", 2),
+        ("llama.rope.dimension_count", dim / 2),
         ("llama.vocab_size", 5),
     ];
     let mut header = b"GGUF".to_vec();
@@ -122,6 +131,22 @@ fn decoder_fixture() -> LlamaModel {
 fn bench_decoder(c: &mut Criterion) {
     let model = decoder_fixture();
     let tokens = [0, 1, 2, 3];
+    let mut full_cache = KvCache::from_config(model.config(), 2).unwrap();
+    let mut last_cache = KvCache::from_config(model.config(), 2).unwrap();
+    let full = model
+        .forward_cached(&[0, 1, 2, 3, 3, 2, 1, 0], 2, 4, &mut full_cache)
+        .unwrap();
+    let last = model
+        .forward_cached_last(&[0, 1, 2, 3, 3, 2, 1, 0], 2, 4, &mut last_cache)
+        .unwrap();
+    for batch in 0..2 {
+        for v in 0..5 {
+            assert!(
+                (last.as_slice()[batch * 5 + v] - full.as_slice()[(batch * 4 + 3) * 5 + v]).abs()
+                    < 1e-6
+            );
+        }
+    }
     c.bench_function("decoder_f32_b1_s4_d4_l1_full", |b| {
         b.iter(|| model.forward(black_box(&tokens), 1, 4).unwrap());
     });
@@ -138,5 +163,71 @@ fn bench_decoder(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_dequant, bench_attention, bench_decoder);
+fn bench_streaming_and_decode(c: &mut Criterion) {
+    let model = model_fixture(4, 1, 512);
+    let vocab = Vocabulary::new(
+        vec!["▁".into(), "a".into(), "b".into(), "c".into(), "d".into()],
+        None,
+        None,
+    )
+    .unwrap();
+    let tokenizer = Tokenizer::from_parts(
+        TokenizerModel::Llama,
+        vocab,
+        SpecialTokens::default(),
+        vec![],
+    );
+    c.bench_function("generation_streaming_decode_256_tokens", |b| {
+        b.iter_batched(
+            || {
+                GenerationSession::new(
+                    &model,
+                    &tokenizer,
+                    Sampler::new(SamplerConfig {
+                        temperature: 0.0,
+                        ..SamplerConfig::default()
+                    })
+                    .unwrap(),
+                    "a",
+                    GenerationConfig {
+                        max_new_tokens: 256,
+                        ..GenerationConfig::default()
+                    },
+                )
+                .unwrap()
+            },
+            |mut session| {
+                while session.next_token().unwrap().is_some() {}
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    let model = model_fixture(256, 4, 128);
+    c.bench_function("decoder_cached_decode_step_d256_l4", |b| {
+        b.iter_batched(
+            || {
+                let mut cache = KvCache::from_config(model.config(), 1).unwrap();
+                let mut scratch = DecodeScratch::default();
+                model
+                    .forward_cached_with_scratch(&[0; 16], 1, 16, &mut cache, &mut scratch)
+                    .unwrap();
+                (cache, scratch)
+            },
+            |(mut cache, mut scratch)| {
+                model
+                    .forward_cached_with_scratch(black_box(&[1]), 1, 1, &mut cache, &mut scratch)
+                    .unwrap()
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_dequant,
+    bench_attention,
+    bench_decoder,
+    bench_streaming_and_decode
+);
 criterion_main!(benches);
