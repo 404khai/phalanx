@@ -19,44 +19,56 @@ fn matmul_rows(lhs: &[f32], rhs: &[f32], out: &mut [f32], k: usize, n: usize) {
     if n == 0 {
         return;
     }
-    for kk in (0..k).step_by(KC) {
-        for jj in (0..n).step_by(NC) {
-            let end = (jj + NC).min(n);
-            for (a, c) in lhs.chunks(k).zip(out.chunks_mut(n)) {
-                for t in kk..(kk + KC).min(k) {
-                    let a = a[t];
-                    let b = &rhs[t * n + jj..t * n + end];
-                    let dst = &mut c[jj..end];
-                    let mut blocks = dst.chunks_exact_mut(8);
-                    let mut weights = b.chunks_exact(8);
-                    for (d, w) in blocks.by_ref().zip(weights.by_ref()) {
-                        for x in 0..8 {
-                            d[x] += a * w[x];
+    for (lhs_block, out_block) in lhs.chunks(MC * k).zip(out.chunks_mut(MC * n)) {
+        let mut sums = vec![0.0f64; out_block.len()];
+        for kk in (0..k).step_by(KC) {
+            for jj in (0..n).step_by(NC) {
+                let end = (jj + NC).min(n);
+                for (a, c) in lhs_block.chunks(k).zip(sums.chunks_mut(n)) {
+                    for t in kk..(kk + KC).min(k) {
+                        let a = f64::from(a[t]);
+                        let b = &rhs[t * n + jj..t * n + end];
+                        let dst = &mut c[jj..end];
+                        let mut blocks = dst.chunks_exact_mut(8);
+                        let mut weights = b.chunks_exact(8);
+                        for (d, w) in blocks.by_ref().zip(weights.by_ref()) {
+                            for x in 0..8 {
+                                d[x] += a * f64::from(w[x]);
+                            }
+                        }
+                        for (d, w) in blocks.into_remainder().iter_mut().zip(weights.remainder()) {
+                            *d += a * f64::from(*w);
                         }
                     }
-                    for (d, w) in blocks.into_remainder().iter_mut().zip(weights.remainder()) {
-                        *d += a * w;
-                    }
                 }
+            }
+        }
+        for (dst, sum) in out_block.iter_mut().zip(sums) {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *dst = sum as f32;
             }
         }
     }
 }
 
 fn dot(lhs: &[f32], rhs: &[f32]) -> f32 {
-    let mut sums = [0.0f32; 8];
+    let mut sums = [0.0f64; 8];
     let mut a = lhs.chunks_exact(8);
     let mut b = rhs.chunks_exact(8);
     for (x, y) in a.by_ref().zip(b.by_ref()) {
         for i in 0..8 {
-            sums[i] += x[i] * y[i];
+            sums[i] += f64::from(x[i]) * f64::from(y[i]);
         }
     }
-    let mut sum: f32 = sums.iter().sum();
+    let mut sum: f64 = sums.iter().sum();
     for (x, y) in a.remainder().iter().zip(b.remainder()) {
-        sum += x * y;
+        sum += f64::from(*x) * f64::from(*y);
     }
-    sum
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        sum as f32
+    }
 }
 
 /// Writes a row-major product with a transposed right operand into `out`.
@@ -428,6 +440,39 @@ mod tests {
                 if want != 0.0 {
                     assert!(error / want.abs() <= 1e-4);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_preserves_small_terms_in_both_matmul_paths() {
+        let k = 4096;
+        let tiny = 2.0_f32.powi(-24);
+        let mut weight_row = vec![tiny; k];
+        weight_row[0] = 1.0;
+        weight_row[k - 1] = -1.0;
+        let expected = 4094.0 * tiny;
+        for (m, n) in [(1, 1), (1, 16), (16, 1), (16, 16)] {
+            let lhs = Tensor::ones([m, k]).unwrap();
+            let rhs_nt =
+                Tensor::from_vec(weight_row.repeat(n), Shape::new([n, k]).unwrap()).unwrap();
+            let rhs = rhs_nt.transpose().unwrap();
+            let standard = lhs.matmul(&rhs).unwrap();
+            let transposed = lhs.matmul_nt(&rhs_nt).unwrap();
+            let mut reused = vec![f32::NAN; m * n];
+            Tensor::matmul_nt_into(lhs.as_slice(), rhs_nt.as_slice(), &mut reused, m, k, n);
+            for ((&ordinary, &nt), &slice) in standard
+                .as_slice()
+                .iter()
+                .zip(transposed.as_slice())
+                .zip(&reused)
+            {
+                assert!(
+                    (ordinary - expected).abs() <= 1e-9
+                        && (nt - expected).abs() <= 1e-9
+                        && (slice - expected).abs() <= 1e-9,
+                    "{m}x{k}x{n}: matmul={ordinary}, nt={nt}, slice={slice}, expected={expected}"
+                );
             }
         }
     }
