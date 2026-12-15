@@ -23,6 +23,8 @@
 //! Activations are `(..., D)` where `D = embedding_length`. Rank ≥ 1.
 //! Output shape matches input.
 
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use tracing::debug;
 
 use super::error::LayersError;
@@ -224,33 +226,38 @@ impl RmsNorm {
 
         let data = input.as_slice();
         let mut out = vec![0.0f32; data.len()];
-        let gamma = self.weight.as_slice();
-        debug_assert_eq!(gamma.len(), self.hidden_size);
-
-        // Process each last-dim vector independently.
-        // Match Odyssey: y = (x / RMS(x)) * γ  (not fused x * inv_rms * γ)
-        // to keep float32 rounding aligned for Principle 8 / Rule 6.
-        let n_rows = data.len() / self.hidden_size;
-        for row in 0..n_rows {
-            let base = row * self.hidden_size;
-            let src = &data[base..base + self.hidden_size];
-            let dst = &mut out[base..base + self.hidden_size];
-
-            let mut sum_sq = 0.0f64;
-            for &v in src {
-                let v64 = f64::from(v);
-                sum_sq += v64 * v64;
-            }
-            #[allow(clippy::cast_precision_loss)]
-            let mean_sq = sum_sq / self.hidden_size as f64;
-            #[allow(clippy::cast_possible_truncation)]
-            let rms = (mean_sq + f64::from(self.eps)).sqrt() as f32;
-            for i in 0..self.hidden_size {
-                dst[i] = (src[i] / rms) * gamma[i];
-            }
-        }
-
+        self.forward_slice(data, &mut out);
         Tensor::from_vec(out, Shape::new(shape.to_vec())?)
+    }
+
+    /// Normalize complete rows from `src` into an equally sized destination.
+    pub(crate) fn forward_slice(&self, src: &[f32], dst: &mut [f32]) {
+        assert_eq!(src.len(), dst.len());
+        assert_eq!(src.len() % self.hidden_size, 0);
+        #[cfg(feature = "parallel")]
+        if src.len() / self.hidden_size >= 32 {
+            src.par_chunks(self.hidden_size)
+                .zip(dst.par_chunks_mut(self.hidden_size))
+                .for_each(|(x, y)| self.forward_row(x, y));
+            return;
+        }
+        for (x, y) in src
+            .chunks(self.hidden_size)
+            .zip(dst.chunks_mut(self.hidden_size))
+        {
+            self.forward_row(x, y);
+        }
+    }
+
+    fn forward_row(&self, src: &[f32], dst: &mut [f32]) {
+        let sum_sq: f64 = src.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        #[allow(clippy::cast_precision_loss)]
+        let mean_sq = sum_sq / self.hidden_size as f64;
+        #[allow(clippy::cast_possible_truncation)]
+        let inv_rms = (1.0 / (mean_sq + f64::from(self.eps)).sqrt()) as f32;
+        for ((out, &x), &gamma) in dst.iter_mut().zip(src).zip(self.weight.as_slice()) {
+            *out = x * inv_rms * gamma;
+        }
     }
 }
 
@@ -275,6 +282,32 @@ fn usize_dim(value: u64, name: &str) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_rows_match_division_reference() {
+        let size = 37;
+        #[allow(clippy::cast_precision_loss)]
+        let gamma: Vec<f32> = (0..size).map(|i| 0.5 + i as f32 * 0.01).collect();
+        let norm = RmsNorm::from_tensor(
+            Tensor::from_vec(gamma.clone(), Shape::new([size]).unwrap()).unwrap(),
+            1e-6,
+        )
+        .unwrap();
+        #[allow(clippy::cast_precision_loss)]
+        let data: Vec<f32> = (0..size * 33)
+            .map(|i| (i % 19) as f32 * 0.13 - 1.0)
+            .collect();
+        let input = Tensor::from_vec(data.clone(), Shape::new([33, size]).unwrap()).unwrap();
+        let result = norm.forward(&input).unwrap();
+        for (src, dst) in data.chunks(size).zip(result.as_slice().chunks(size)) {
+            let sum: f64 = src.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let rms = (sum / size as f64 + f64::from(1e-6_f32)).sqrt() as f32;
+            for ((&x, &g), &y) in src.iter().zip(&gamma).zip(dst) {
+                assert!((y - (x / rms) * g).abs() <= 1e-5);
+            }
+        }
+    }
 
     #[test]
     fn ones_gamma_scales_by_inv_rms_only() {

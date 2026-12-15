@@ -203,23 +203,23 @@ impl SwiGlu {
         let rows: usize = shape[..shape.len() - 1].iter().product();
         let flat = input.reshape([rows, self.hidden_size])?;
 
-        // y = x @ Wᵀ  with W stored as (out, in)
-        let gate = linear(&flat, &self.w_gate)?;
-        let up = linear(&flat, &self.w_up)?;
-        let gated = silu(&gate)?.mul(&up)?;
-        let out_flat = linear(&gated, &self.w_down)?;
+        let mut gate = flat.matmul_nt(&self.w_gate)?;
+        let up = flat.matmul_nt(&self.w_up)?;
+        silu_mul_inplace(&mut gate, &up);
+        let out_flat = gate.matmul_nt(&self.w_down)?;
 
         out_flat.into_shape(shape.to_vec())
     }
 }
 
-/// `nn.Linear`-style product: `x @ Wᵀ` for `W` shaped `[out, in]`.
-fn linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
-    let weight_t = weight.transpose()?;
-    x.matmul(&weight_t)
+fn silu_mul_inplace(gate: &mut Tensor, up: &Tensor) {
+    for (g, &u) in gate.as_mut_slice().iter_mut().zip(up.as_slice()) {
+        *g = (*g * (1.0 / (1.0 + (-*g).exp()))) * u;
+    }
 }
 
 /// `SiLU` / `Swish`: `x · σ(x)` with `σ(x) = 1 / (1 + e^{-x})`.
+#[cfg(test)]
 fn silu(x: &Tensor) -> Result<Tensor> {
     let data: Vec<f32> = x
         .as_slice()
@@ -433,6 +433,43 @@ mod tests {
             .collect();
         for (got, want) in output.as_slice().iter().zip(&expected) {
             assert!((got - want).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn fused_silu_multiply_matches_unfused() {
+        let mut gate = Tensor::from_vec(
+            vec![-20.0, -2.0, 0.0, 1.0, 20.0],
+            Shape::new([1, 5]).unwrap(),
+        )
+        .unwrap();
+        let up =
+            Tensor::from_vec(vec![2.0, -3.0, 0.0, 0.25, 4.0], Shape::new([1, 5]).unwrap()).unwrap();
+        let expected = silu(&gate).unwrap().mul(&up).unwrap();
+        silu_mul_inplace(&mut gate, &up);
+        for (&got, &want) in gate.as_slice().iter().zip(expected.as_slice()) {
+            assert!((got - want).abs() <= 1e-5);
+        }
+    }
+
+    #[test]
+    fn forward_matches_unfused_transposed_projections() {
+        let (gate, up, down) = toy_weights(8, 16);
+        let ffn = SwiGlu::from_tensors(gate.clone(), up.clone(), down.clone()).unwrap();
+        #[allow(clippy::cast_precision_loss)]
+        let values = (0..17 * 8).map(|i| (i % 13) as f32 * 0.2 - 1.0).collect();
+        let input = Tensor::from_vec(values, Shape::new([17, 8]).unwrap()).unwrap();
+        let gate_out = input.matmul(&gate.transpose().unwrap()).unwrap();
+        let up_out = input.matmul(&up.transpose().unwrap()).unwrap();
+        let expected = silu(&gate_out)
+            .unwrap()
+            .mul(&up_out)
+            .unwrap()
+            .matmul(&down.transpose().unwrap())
+            .unwrap();
+        let actual = ffn.forward(&input).unwrap();
+        for (&got, &want) in actual.as_slice().iter().zip(expected.as_slice()) {
+            assert!((got - want).abs() <= 1e-5, "{got} vs {want}");
         }
     }
 

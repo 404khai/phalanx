@@ -15,6 +15,7 @@ anyhow = { version = "1.0.104", optional = true }
 clap = { version = "4.5", features = ["derive"], optional = true }
 half = "2.7.1"
 memmap2 = "0.9.11"
+rayon = { version = "1.10", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0.19"
@@ -23,8 +24,9 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"], optional =
 unicode-normalization = "0.1"
 
 [features]
-default = ["cli"]
+default = ["cli", "parallel"]
 cli = ["dep:anyhow", "dep:clap", "dep:tracing-subscriber"]
+parallel = ["dep:rayon"]
 
 [[bin]]
 name = "phalanx"
