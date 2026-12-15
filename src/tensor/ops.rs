@@ -1,9 +1,5 @@
 //! Elementary tensor kernels used by later transformer layers.
 //!
-//! Phase 2 prioritizes **correctness and clarity** over throughput. Naïve
-//! loops are intentional: they establish reference behaviour before SIMD,
-//! multithreading, or BLAS backends arrive in the profiling phases.
-//!
 //! References for the linear-algebra building blocks:
 //! - Golub & Van Loan, *Matrix Computations* (matmul structure)
 //! - `NumPy` broadcasting rules (explicitly **not** implemented yet)
@@ -12,6 +8,109 @@ use super::dense::Tensor;
 use super::error::TensorError;
 use super::shape::Shape;
 use crate::errors::Result;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+
+const MC: usize = 64;
+const KC: usize = 256;
+const NC: usize = 64;
+
+fn matmul_rows(lhs: &[f32], rhs: &[f32], out: &mut [f32], k: usize, n: usize) {
+    if n == 0 {
+        return;
+    }
+    for kk in (0..k).step_by(KC) {
+        for jj in (0..n).step_by(NC) {
+            let end = (jj + NC).min(n);
+            for (a, c) in lhs.chunks(k).zip(out.chunks_mut(n)) {
+                for t in kk..(kk + KC).min(k) {
+                    let a = a[t];
+                    let b = &rhs[t * n + jj..t * n + end];
+                    let dst = &mut c[jj..end];
+                    let mut blocks = dst.chunks_exact_mut(8);
+                    let mut weights = b.chunks_exact(8);
+                    for (d, w) in blocks.by_ref().zip(weights.by_ref()) {
+                        for x in 0..8 {
+                            d[x] += a * w[x];
+                        }
+                    }
+                    for (d, w) in blocks.into_remainder().iter_mut().zip(weights.remainder()) {
+                        *d += a * w;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn dot(lhs: &[f32], rhs: &[f32]) -> f32 {
+    let mut sums = [0.0f32; 8];
+    let mut a = lhs.chunks_exact(8);
+    let mut b = rhs.chunks_exact(8);
+    for (x, y) in a.by_ref().zip(b.by_ref()) {
+        for i in 0..8 {
+            sums[i] += x[i] * y[i];
+        }
+    }
+    let mut sum: f32 = sums.iter().sum();
+    for (x, y) in a.remainder().iter().zip(b.remainder()) {
+        sum += x * y;
+    }
+    sum
+}
+
+/// Writes a row-major product with a transposed right operand into `out`.
+pub(crate) fn matmul_nt_into(
+    lhs: &[f32],
+    rhs: &[f32],
+    out: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    assert_eq!(lhs.len(), m * k);
+    assert_eq!(rhs.len(), n * k);
+    assert_eq!(out.len(), m * n);
+    if m == 0 || n == 0 {
+        return;
+    }
+    #[cfg(feature = "parallel")]
+    if m == 1 && n.saturating_mul(k) >= 65_536 {
+        out.par_iter_mut().enumerate().for_each(|(j, value)| {
+            *value = dot(lhs, &rhs[j * k..(j + 1) * k]);
+        });
+        return;
+    }
+    #[cfg(feature = "parallel")]
+    if m > 1 && m.saturating_mul(n).saturating_mul(k) >= 65_536 {
+        out.par_chunks_mut(4 * n)
+            .enumerate()
+            .for_each(|(block, panel)| {
+                for jj in (0..n).step_by(NC) {
+                    for (row_index, row) in panel.chunks_mut(n).enumerate() {
+                        let input_row = block * 4 + row_index;
+                        for (offset, value) in row[jj..(jj + NC).min(n)].iter_mut().enumerate() {
+                            let output_col = jj + offset;
+                            *value = dot(
+                                &lhs[input_row * k..(input_row + 1) * k],
+                                &rhs[output_col * k..(output_col + 1) * k],
+                            );
+                        }
+                    }
+                }
+            });
+        return;
+    }
+    for ii in (0..m).step_by(MC) {
+        for jj in (0..n).step_by(NC) {
+            for i in ii..(ii + MC).min(m) {
+                for j in jj..(jj + NC).min(n) {
+                    out[i * n + j] = dot(&lhs[i * k..(i + 1) * k], &rhs[j * k..(j + 1) * k]);
+                }
+            }
+        }
+    }
+}
 
 impl Tensor {
     /// Element-wise addition; shapes must match exactly.
@@ -68,10 +167,7 @@ impl Tensor {
         }
     }
 
-    /// Naive dense matrix product for rank-2 tensors: `[M, K] × [K, N] → [M, N]`.
-    ///
-    /// Complexity is \(O(M \cdot N \cdot K)\). No blocking / SIMD yet — this is
-    /// the reference kernel later phases will compare against.
+    /// Dense matrix product for rank-2 tensors: `[M, K] × [K, N] → [M, N]`.
     ///
     /// # Errors
     ///
@@ -110,22 +206,63 @@ impl Tensor {
         let right = rhs.as_slice();
         let mut out = vec![0.0f32; m * n];
 
-        // ijk loop with f64 accumulators — keeps reference kernels aligned with
-        // PyTorch/BLAS float32 results tightly enough for Spec parity checks.
-        for i in 0..m {
-            for j in 0..n {
-                let mut acc = 0.0f64;
-                for t in 0..k {
-                    acc += f64::from(left[i * k + t]) * f64::from(right[t * n + j]);
-                }
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    out[i * n + j] = acc as f32;
-                }
+        if k != 0 && n != 0 {
+            #[cfg(feature = "parallel")]
+            if m >= 16 && m.saturating_mul(n).saturating_mul(k) >= 65_536 {
+                out.par_chunks_mut(MC * n)
+                    .enumerate()
+                    .for_each(|(block, dst)| {
+                        let start = block * MC * k;
+                        matmul_rows(&left[start..start + dst.len() / n * k], right, dst, k, n);
+                    });
+            } else {
+                matmul_rows(left, right, &mut out, k, n);
             }
+            #[cfg(not(feature = "parallel"))]
+            matmul_rows(left, right, &mut out, k, n);
         }
 
         Self::from_vec(out, Shape::new([m, n])?)
+    }
+
+    /// Multiplies `[M, K]` by the transpose of `[N, K]` without copying it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either tensor is not rank 2 or their inner dimensions differ.
+    pub fn matmul_nt(&self, rhs: &Self) -> Result<Self> {
+        for rank in [self.rank(), rhs.rank()] {
+            if rank != 2 {
+                return Err(TensorError::RankMismatch {
+                    expected: 2,
+                    got: rank,
+                }
+                .into());
+            }
+        }
+        let (m, k, n) = (self.shape()[0], self.shape()[1], rhs.shape()[0]);
+        if k != rhs.shape()[1] {
+            return Err(TensorError::MatMulIncompatible {
+                lhs: self.shape().to_string(),
+                rhs: rhs.shape().to_string(),
+            }
+            .into());
+        }
+        let mut out = vec![0.0; m * n];
+        Self::matmul_nt_into(self.as_slice(), rhs.as_slice(), &mut out, m, k, n);
+        Self::from_vec(out, Shape::new([m, n])?)
+    }
+
+    /// Writes a product with a transposed right operand into an existing buffer.
+    pub(crate) fn matmul_nt_into(
+        lhs: &[f32],
+        rhs: &[f32],
+        out: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        matmul_nt_into(lhs, rhs, out, m, k, n);
     }
 
     /// Materialize the transpose of a rank-2 tensor (`[M, N] → [N, M]`).
@@ -150,9 +287,13 @@ impl Tensor {
         let src = self.as_slice();
         let mut out = vec![0.0f32; rows * cols];
 
-        for i in 0..rows {
-            for j in 0..cols {
-                out[j * rows + i] = src[i * cols + j];
+        for ii in (0..rows).step_by(32) {
+            for jj in (0..cols).step_by(32) {
+                for i in ii..(ii + 32).min(rows) {
+                    for j in jj..(jj + 32).min(cols) {
+                        out[j * rows + i] = src[i * cols + j];
+                    }
+                }
             }
         }
 
@@ -186,11 +327,109 @@ impl Tensor {
 }
 
 #[cfg(test)]
+fn matmul_reference_f64(lhs: &[f32], rhs: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+    let mut out = vec![0.0; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            let mut sum = 0.0f64;
+            for t in 0..k {
+                sum += f64::from(lhs[i * k + t]) * f64::from(rhs[t * n + j]);
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                out[i * n + j] = sum as f32;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn approx_eq(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-5, "{a} ≉ {b}");
+    }
+
+    #[test]
+    fn kernels_match_f64_reference_on_irregular_shapes() {
+        for (m, k, n) in [(1, 7, 13), (17, 65, 33), (64, 256, 128), (1, 4096, 1024)] {
+            #[allow(clippy::cast_precision_loss)]
+            let lhs: Vec<f32> = (0..m * k).map(|i| 0.01 + (i % 17) as f32 * 0.001).collect();
+            #[allow(clippy::cast_precision_loss)]
+            let rhs: Vec<f32> = (0..k * n).map(|i| 0.01 + (i % 23) as f32 * 0.001).collect();
+            let expected = matmul_reference_f64(&lhs, &rhs, m, k, n);
+            let a = Tensor::from_vec(lhs, Shape::new([m, k]).unwrap()).unwrap();
+            let b = Tensor::from_vec(rhs, Shape::new([k, n]).unwrap()).unwrap();
+            let actual = a.matmul(&b).unwrap();
+            let actual_nt = a.matmul_nt(&b.transpose().unwrap()).unwrap();
+            for (want, (got, got_nt)) in expected
+                .iter()
+                .zip(actual.as_slice().iter().zip(actual_nt.as_slice()))
+            {
+                for v in [got, got_nt] {
+                    let abs = (v - want).abs();
+                    assert!(
+                        abs <= 1e-4 && abs / want.abs() <= 1e-4,
+                        "got {v}, expected {want}, abs {abs}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matmul_empty_and_shape_validation() {
+        for (m, k, n) in [(0, 3, 4), (2, 0, 4), (2, 3, 0)] {
+            let a = Tensor::zeros([m, k]).unwrap();
+            let b = Tensor::zeros([n, k]).unwrap();
+            assert_eq!(
+                a.matmul_nt(&b).unwrap(),
+                a.matmul(&b.transpose().unwrap()).unwrap()
+            );
+        }
+        assert!(
+            Tensor::zeros([2])
+                .unwrap()
+                .matmul_nt(&Tensor::zeros([2, 2]).unwrap())
+                .is_err()
+        );
+        assert!(
+            Tensor::zeros([2, 3])
+                .unwrap()
+                .matmul_nt(&Tensor::zeros([4, 2]).unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn signed_products_and_reused_nt_output_match_reference() {
+        let (m, k, n) = (17, 65, 33);
+        #[allow(clippy::cast_precision_loss)]
+        let lhs: Vec<_> = (0..m * k)
+            .map(|i| (i % 13) as f32 * 0.03125 - 0.125)
+            .collect();
+        #[allow(clippy::cast_precision_loss)]
+        let rhs: Vec<_> = (0..k * n)
+            .map(|i| (i % 11) as f32 * 0.03125 - 0.125)
+            .collect();
+        let expected = matmul_reference_f64(&lhs, &rhs, m, k, n);
+        let left = Tensor::from_vec(lhs, Shape::new([m, k]).unwrap()).unwrap();
+        let right = Tensor::from_vec(rhs, Shape::new([k, n]).unwrap()).unwrap();
+        let bt = right.transpose().unwrap();
+        let actual = left.matmul(&right).unwrap();
+        let mut reused = vec![42.0; m * n];
+        Tensor::matmul_nt_into(left.as_slice(), bt.as_slice(), &mut reused, m, k, n);
+        for ((&want, &got), &nt) in expected.iter().zip(actual.as_slice()).zip(&reused) {
+            for value in [got, nt] {
+                let error = (value - want).abs();
+                assert!(error <= 1e-4);
+                if want != 0.0 {
+                    assert!(error / want.abs() <= 1e-4);
+                }
+            }
+        }
     }
 
     #[test]
