@@ -19,7 +19,7 @@ mod rmsnorm;
 mod rope;
 mod swiglu;
 
-pub(crate) use attention::load_matrix;
+pub(crate) use attention::load_linear;
 pub use attention::{
     ATTN_K_WEIGHT_SUFFIX, ATTN_OUTPUT_WEIGHT_SUFFIX, ATTN_Q_WEIGHT_SUFFIX, ATTN_V_WEIGHT_SUFFIX,
     ATTN_WEIGHT_PREFIX, Attention, attn_k_weight_name, attn_output_weight_name, attn_q_weight_name,

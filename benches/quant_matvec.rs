@@ -4,6 +4,7 @@
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use phalanx::{
+    Shape, Tensor,
     gguf::{GgmlType, TensorInfo},
     weights::{QuantMeta, QuantizedMatrix, WeightTensor},
 };
@@ -12,6 +13,7 @@ use std::hint::black_box;
 fn benchmark(c: &mut Criterion) {
     let (rows, cols) = (4096, 4096);
     let x: Vec<f32> = (0..cols).map(|i| ((i % 31) as f32 - 15.0) / 31.0).collect();
+    let input = Tensor::from_vec(x.clone(), Shape::new([1, cols]).unwrap()).unwrap();
     let mut group = c.benchmark_group("quant_matvec_4096");
     for kind in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4K, GgmlType::Q6K] {
         let meta = QuantMeta::for_type(kind).unwrap();
@@ -37,7 +39,19 @@ fn benchmark(c: &mut Criterion) {
             data: &data,
         };
         let matrix = QuantizedMatrix::new(rows, cols, kind, data.clone()).unwrap();
+        let dense = view
+            .to_f32_tensor()
+            .unwrap()
+            .into_shape([rows, cols])
+            .unwrap();
         let mut out = vec![0.0; rows];
+        group.bench_with_input(
+            BenchmarkId::new("dense_matmul_nt", format!("{kind:?}")),
+            &kind,
+            |b, _| {
+                b.iter(|| black_box(&input).matmul_nt(black_box(&dense)).unwrap());
+            },
+        );
         group.bench_with_input(
             BenchmarkId::new("direct", format!("{kind:?}")),
             &kind,

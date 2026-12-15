@@ -29,7 +29,7 @@ impl WeightTensor<'_> {
     /// # Errors
     /// Returns an error for unsupported types, dimensions, or payloads.
     pub fn to_quantized_matrix(&self, rows: usize, cols: usize) -> Result<QuantizedMatrix> {
-        if self.info.dimensions.as_slice() != [cols as u64, rows as u64] {
+        if !matrix_dimensions_match(&self.info.dimensions, cols, rows) {
             return Err(crate::tensor::TensorError::ShapeMismatch {
                 expected: format!("[{cols}, {rows}]"),
                 got: format!("{:?}", self.info.dimensions),
@@ -45,7 +45,7 @@ impl WeightTensor<'_> {
     /// Returns an error for incompatible dimensions or invalid payloads.
     pub fn to_linear_weight(&self, rows: usize, cols: usize) -> Result<LinearWeight> {
         let dims = self.info.dimensions.as_slice();
-        if dims == [cols as u64, rows as u64] {
+        if matrix_dimensions_match(dims, cols, rows) {
             if matches!(
                 self.ggml_type(),
                 GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4K | GgmlType::Q6K
@@ -65,7 +65,7 @@ impl WeightTensor<'_> {
                 self.to_f32_tensor()?.into_shape([rows, cols])?,
             ));
         }
-        if dims == [rows as u64, cols as u64] {
+        if matrix_dimensions_match(dims, rows, cols) {
             return Ok(LinearWeight::Dense(
                 self.to_f32_tensor()?
                     .into_shape([cols, rows])?
@@ -200,4 +200,11 @@ impl WeightTensor<'_> {
         }
         Tensor::from_vec(values, shape)
     }
+}
+
+pub(super) fn matrix_dimensions_match(dims: &[u64], first: usize, second: usize) -> bool {
+    dims.len() >= 2
+        && dims[0] == first as u64
+        && dims[1] == second as u64
+        && dims[2..].iter().all(|&dim| dim == 1)
 }

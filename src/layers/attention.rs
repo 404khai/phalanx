@@ -28,7 +28,7 @@ use crate::cache::{CacheError, LayerKvCache};
 use crate::errors::Result;
 use crate::model::ModelConfig;
 use crate::tensor::{Shape, Tensor};
-use crate::weights::WeightSet;
+use crate::weights::{LinearWeight, WeightSet};
 
 /// GGUF suffix for query projection.
 pub const ATTN_Q_WEIGHT_SUFFIX: &str = ".attn_q.weight";
@@ -68,10 +68,10 @@ pub fn attn_output_weight_name(layer: usize) -> String {
 /// Causal self-attention with optional GQA.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Attention {
-    w_q: Tensor,
-    w_k: Tensor,
-    w_v: Tensor,
-    w_o: Tensor,
+    w_q: LinearWeight,
+    w_k: LinearWeight,
+    w_v: LinearWeight,
+    w_o: LinearWeight,
     hidden_size: usize,
     num_heads: usize,
     num_kv_heads: usize,
@@ -92,11 +92,11 @@ impl Attention {
         let q_out = num_heads * head_dim;
         let kv_out = num_kv * head_dim;
 
-        let w_q = load_matrix(weights, &attn_q_weight_name(layer), q_out, hidden)?;
-        let w_k = load_matrix(weights, &attn_k_weight_name(layer), kv_out, hidden)?;
-        let w_v = load_matrix(weights, &attn_v_weight_name(layer), kv_out, hidden)?;
-        let w_o = load_matrix(weights, &attn_output_weight_name(layer), hidden, q_out)?;
-        Self::from_tensors(w_q, w_k, w_v, w_o, num_heads, num_kv, head_dim)
+        let w_q = load_linear(weights, &attn_q_weight_name(layer), q_out, hidden)?;
+        let w_k = load_linear(weights, &attn_k_weight_name(layer), kv_out, hidden)?;
+        let w_v = load_linear(weights, &attn_v_weight_name(layer), kv_out, hidden)?;
+        let w_o = load_linear(weights, &attn_output_weight_name(layer), hidden, q_out)?;
+        Self::from_linear(w_q, w_k, w_v, w_o, num_heads, num_kv, head_dim)
     }
 
     /// Build from materialised Spec-shaped weights (validators / tests).
@@ -111,6 +111,26 @@ impl Attention {
         w_k: Tensor,
         w_v: Tensor,
         w_o: Tensor,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<Self> {
+        Self::from_linear(
+            LinearWeight::Dense(w_q),
+            LinearWeight::Dense(w_k),
+            LinearWeight::Dense(w_v),
+            LinearWeight::Dense(w_o),
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        )
+    }
+
+    fn from_linear(
+        w_q: LinearWeight,
+        w_k: LinearWeight,
+        w_v: LinearWeight,
+        w_o: LinearWeight,
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
@@ -135,10 +155,10 @@ impl Attention {
         let q_out = num_heads * head_dim;
         let kv_out = num_kv_heads * head_dim;
 
-        let q = w_q.shape().as_slice();
-        let k = w_k.shape().as_slice();
-        let v = w_v.shape().as_slice();
-        let o = w_o.shape().as_slice();
+        let q = w_q.shape();
+        let k = w_k.shape();
+        let v = w_v.shape();
+        let o = w_o.shape();
         if q.len() != 2 || k.len() != 2 || v.len() != 2 || o.len() != 2 {
             return Err(LayersError::InvalidWeightShape {
                 name: "attn_q.weight".into(),
@@ -215,25 +235,46 @@ impl Attention {
 
     /// Query projection weight `[H·d, D]`.
     #[must_use]
-    pub fn w_q(&self) -> &Tensor {
-        &self.w_q
+    pub const fn w_q(&self) -> Option<&Tensor> {
+        self.w_q.as_dense()
     }
 
     /// Key projection weight `[H_kv·d, D]`.
     #[must_use]
-    pub fn w_k(&self) -> &Tensor {
-        &self.w_k
+    pub const fn w_k(&self) -> Option<&Tensor> {
+        self.w_k.as_dense()
     }
 
     /// Value projection weight `[H_kv·d, D]`.
     #[must_use]
-    pub fn w_v(&self) -> &Tensor {
-        &self.w_v
+    pub const fn w_v(&self) -> Option<&Tensor> {
+        self.w_v.as_dense()
     }
 
     /// Output projection weight `[D, H·d]`.
     #[must_use]
-    pub fn w_o(&self) -> &Tensor {
+    pub const fn w_o(&self) -> Option<&Tensor> {
+        self.w_o.as_dense()
+    }
+
+    /// Query projection, dense or quantized.
+    #[must_use]
+    pub const fn w_q_weight(&self) -> &LinearWeight {
+        &self.w_q
+    }
+    /// Key projection, dense or quantized.
+    #[must_use]
+    pub const fn w_k_weight(&self) -> &LinearWeight {
+        &self.w_k
+    }
+    /// Value projection, dense or quantized.
+    #[must_use]
+    pub const fn w_v_weight(&self) -> &LinearWeight {
+        &self.w_v
+    }
+    /// Output projection, dense or quantized.
+    #[must_use]
+    pub const fn w_o_weight(&self) -> &LinearWeight {
         &self.w_o
     }
 
@@ -533,26 +574,8 @@ impl Attention {
 }
 
 /// `nn.Linear`-style product: `x @ Wᵀ` for `W` shaped `[out, in]`.
-#[allow(clippy::cast_possible_truncation)]
-fn linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
-    let k = weight.shape().as_slice()[1];
-    let n = weight.shape().as_slice()[0];
-    let shape = x.shape().as_slice();
-    let m = shape[..shape.len() - 1].iter().product();
-    let mut out = vec![0.0; m * n];
-    if k == 0 || n == 0 {
-        return Tensor::from_vec(out, Shape::new([m, n])?);
-    }
-    for (row, dst) in x.as_slice().chunks_exact(k).zip(out.chunks_exact_mut(n)) {
-        for (weights, value) in weight.as_slice().chunks_exact(k).zip(dst) {
-            *value = row
-                .iter()
-                .zip(weights)
-                .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                .sum::<f64>() as f32;
-        }
-    }
-    Tensor::from_vec(out, Shape::new([m, n])?)
+fn linear(x: &Tensor, weight: &LinearWeight) -> Result<Tensor> {
+    weight.project(x)
 }
 
 /// Row-major `[B*S, H*d]` → `[B, H, S, d]` flat buffer.
@@ -834,6 +857,35 @@ fn attention_sdpa_cached(
         }
     }
     out
+}
+
+pub(crate) fn load_linear(
+    weights: &WeightSet,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<LinearWeight> {
+    let view = match weights.tensor(name) {
+        Ok(view) => view,
+        Err(crate::PhalanxError::Weights(crate::weights::WeightsError::TensorNotFound {
+            ..
+        })) => {
+            return Err(LayersError::InvalidWeightShape {
+                name: name.into(),
+                reason: format!("tensor '{name}' not found in weight set"),
+            }
+            .into());
+        }
+        Err(err) => return Err(err),
+    };
+    let dims = squeeze_trailing_ones(&view.info.dimensions);
+    if dims.len() != 2
+        || !((dims[0] == cols as u64 && dims[1] == rows as u64)
+            || (dims[0] == rows as u64 && dims[1] == cols as u64))
+    {
+        return load_matrix(weights, name, rows, cols).map(LinearWeight::Dense);
+    }
+    weights.to_linear_weight(name, rows, cols)
 }
 
 pub(crate) fn load_matrix(

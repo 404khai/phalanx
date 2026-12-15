@@ -56,7 +56,9 @@ pub use tokenizer::{
 };
 #[cfg(feature = "cli")]
 pub use utils::{LogConfig, init_logging};
-pub use weights::{QuantMeta, WeightSet, WeightStorage, WeightTensor, WeightsError};
+pub use weights::{
+    LinearWeight, QuantMeta, QuantizedMatrix, WeightSet, WeightStorage, WeightTensor, WeightsError,
+};
 
 /// Library version string, matching `Cargo.toml`.
 ///
