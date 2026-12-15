@@ -94,3 +94,7 @@ harness = false
 [[bench]]
 name = "inference"
 harness = false
+
+[[bench]]
+name = "quant_matvec"
+harness = false

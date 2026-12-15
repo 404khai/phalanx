@@ -2,9 +2,9 @@
 
 use crate::cache::CacheError;
 use crate::layers::{
-    EmbeddingTable, LayersError, OUTPUT_NORM_WEIGHT, RmsNorm, Rope, TransformerBlock, load_matrix,
+    EmbeddingTable, LayersError, OUTPUT_NORM_WEIGHT, RmsNorm, Rope, TransformerBlock, load_linear,
 };
-use crate::weights::WeightsError;
+use crate::weights::{LinearWeight, WeightsError};
 use crate::{KvCache, ModelConfig, PhalanxError, Result, Tensor, WeightSet};
 
 /// GGUF language-model head name; omitted for tied embeddings.
@@ -17,7 +17,7 @@ pub struct LlamaModel {
     embeddings: EmbeddingTable,
     blocks: Vec<TransformerBlock>,
     output_norm: RmsNorm,
-    output: Tensor,
+    output: LinearWeight,
     rope: Rope,
 }
 
@@ -30,14 +30,14 @@ impl LlamaModel {
         let config = ModelConfig::from_gguf(weights.gguf())?;
         let embeddings = EmbeddingTable::from_weights(weights, &config)?;
         let output = match weights.tensor(OUTPUT_WEIGHT) {
-            Ok(_) => load_matrix(
+            Ok(_) => load_linear(
                 weights,
                 OUTPUT_WEIGHT,
                 embeddings.vocab_size(),
                 embeddings.embedding_length(),
             )?,
             Err(PhalanxError::Weights(WeightsError::TensorNotFound { .. })) => {
-                embeddings.weight().clone()
+                LinearWeight::Dense(embeddings.weight().clone())
             }
             Err(err) => return Err(err),
         };
@@ -62,6 +62,12 @@ impl LlamaModel {
         &self.config
     }
 
+    /// Language-model head, dense or quantized.
+    #[must_use]
+    pub const fn output_weight(&self) -> &LinearWeight {
+        &self.output
+    }
+
     fn embed(&self, tokens: &[u32], batch: usize, seq: usize) -> Result<Tensor> {
         if batch == 0 || seq == 0 || batch.checked_mul(seq) != Some(tokens.len()) {
             return Err(LayersError::InvalidActivationShape {
@@ -83,10 +89,11 @@ impl LlamaModel {
     fn logits(&self, hidden: &Tensor) -> Result<Tensor> {
         let shape = hidden.shape().as_slice();
         let normalized = self.output_norm.forward(hidden)?;
-        normalized
-            .into_shape([shape[0] * shape[1], shape[2]])?
-            .matmul(&self.output.transpose()?)?
-            .into_shape([shape[0], shape[1], self.embeddings.vocab_size()])
+        self.output.project(&normalized)?.into_shape([
+            shape[0],
+            shape[1],
+            self.embeddings.vocab_size(),
+        ])
     }
 
     /// Compute `[batch, seq, vocab]` logits for row-major token IDs.

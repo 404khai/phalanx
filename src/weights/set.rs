@@ -113,7 +113,7 @@ impl WeightSet {
         cols: usize,
     ) -> Result<QuantizedMatrix> {
         let view = self.tensor(name)?;
-        if view.info.dimensions.as_slice() != [cols as u64, rows as u64] {
+        if !super::tensor::matrix_dimensions_match(&view.info.dimensions, cols, rows) {
             return Err(crate::tensor::TensorError::ShapeMismatch {
                 expected: format!("[{cols}, {rows}]"),
                 got: format!("{:?}", view.info.dimensions),
@@ -140,7 +140,7 @@ impl WeightSet {
     /// Returns an error for missing tensors, incompatible dimensions or invalid payloads.
     pub fn to_linear_weight(&self, name: &str, rows: usize, cols: usize) -> Result<LinearWeight> {
         let view = self.tensor(name)?;
-        if view.info.dimensions.as_slice() == [cols as u64, rows as u64]
+        if super::tensor::matrix_dimensions_match(&view.info.dimensions, cols, rows)
             && matches!(
                 view.ggml_type(),
                 crate::gguf::GgmlType::Q8_0

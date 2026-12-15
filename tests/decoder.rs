@@ -117,6 +117,126 @@ fn fixture_bytes(tied: bool, malformed_head: bool) -> Vec<u8> {
     header
 }
 
+fn quantized_fixture(quantized: bool) -> WeightSet {
+    let mut tensors = vec![
+        ("token_embd.weight".to_owned(), vec![32_u64, 5]),
+        ("output_norm.weight".to_owned(), vec![32]),
+        ("output.weight".to_owned(), vec![32, 5]),
+    ];
+    for (name, dims) in [
+        ("attn_norm.weight", vec![32]),
+        ("ffn_norm.weight", vec![32]),
+        ("attn_q.weight", vec![32, 32]),
+        ("attn_k.weight", vec![32, 16]),
+        ("attn_v.weight", vec![32, 16]),
+        ("attn_output.weight", vec![32, 32]),
+        ("ffn_gate.weight", vec![32, 64]),
+        ("ffn_up.weight", vec![32, 64]),
+        ("ffn_down.weight", vec![64, 32]),
+    ] {
+        tensors.push((format!("blk.0.{name}"), dims));
+    }
+    let metadata = [
+        ("llama.context_length", 8),
+        ("llama.embedding_length", 32),
+        ("llama.feed_forward_length", 64),
+        ("llama.block_count", 1),
+        ("llama.attention.head_count", 2),
+        ("llama.attention.head_count_kv", 1),
+        ("llama.rope.dimension_count", 16),
+        ("llama.vocab_size", 5),
+    ];
+    let mut header = b"GGUF".to_vec();
+    u32le(&mut header, 3);
+    header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    header.extend_from_slice(&((metadata.len() + 2) as u64).to_le_bytes());
+    string(&mut header, "general.architecture");
+    u32le(&mut header, 8);
+    string(&mut header, "llama");
+    for (key, value) in metadata {
+        string(&mut header, key);
+        u32le(&mut header, 4);
+        u32le(&mut header, value);
+    }
+    string(&mut header, "llama.attention.layer_norm_rms_epsilon");
+    u32le(&mut header, 6);
+    header.extend_from_slice(&1e-5_f32.to_le_bytes());
+    let mut payload = Vec::new();
+    for (index, (name, dims)) in tensors.into_iter().enumerate() {
+        align(&mut payload);
+        string(&mut header, &name);
+        u32le(&mut header, u32::try_from(dims.len()).unwrap());
+        for &dim in &dims {
+            header.extend_from_slice(&dim.to_le_bytes());
+        }
+        let projection = dims.len() == 2 && name != "token_embd.weight";
+        u32le(&mut header, if quantized && projection { 8 } else { 0 });
+        header.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        let count = usize::try_from(dims.iter().product::<u64>()).unwrap();
+        for block in 0..count.div_ceil(32) {
+            if quantized && projection {
+                payload.extend_from_slice(&half::f16::from_f32(0.015_625).to_le_bytes());
+            }
+            for j in 0..(count - block * 32).min(32) {
+                let q = i8::try_from((block * 32 + j + index * 3) % 15).unwrap() - 7;
+                if quantized && projection {
+                    payload.extend_from_slice(&q.to_ne_bytes());
+                } else {
+                    let value = if dims.len() == 1 {
+                        1.0
+                    } else {
+                        f32::from(q) * 0.015_625
+                    };
+                    payload.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+    }
+    align(&mut header);
+    header.extend_from_slice(&payload);
+    WeightSet::from_bytes(header).unwrap()
+}
+
+#[test]
+fn quantized_decoder_keeps_projection_weights_and_matches_dense() {
+    use phalanx::LinearWeight;
+    let weights = quantized_fixture(true);
+    let model = LlamaModel::from_weights(&weights).unwrap();
+    let dense = LlamaModel::from_weights(&quantized_fixture(false)).unwrap();
+    assert!(matches!(model.output_weight(), LinearWeight::Quantized(_)));
+    let attention = Attention::from_weights(&weights, 0, model.config()).unwrap();
+    for weight in [
+        attention.w_q_weight(),
+        attention.w_k_weight(),
+        attention.w_v_weight(),
+        attention.w_o_weight(),
+    ] {
+        assert!(matches!(weight, LinearWeight::Quantized(_)));
+    }
+    assert!(attention.w_q().is_none());
+    let ffn = SwiGlu::from_weights(&weights, 0, model.config()).unwrap();
+    for weight in [ffn.w_gate_weight(), ffn.w_up_weight(), ffn.w_down_weight()] {
+        assert!(matches!(weight, LinearWeight::Quantized(_)));
+    }
+    assert!(ffn.w_gate().is_none());
+    let tokens = [0, 1, 2, 3];
+    let expected = dense.forward(&tokens, 1, 4).unwrap();
+    let actual = model.forward(&tokens, 1, 4).unwrap();
+    close(expected.as_slice(), actual.as_slice());
+    let mut cache = KvCache::from_config(model.config(), 1).unwrap();
+    let cached = model
+        .forward_cached(&tokens[..2], 1, 2, &mut cache)
+        .unwrap();
+    close(&actual.as_slice()[..10], cached.as_slice());
+    for (step, token) in tokens[2..].iter().enumerate() {
+        let cached = model.forward_cached(&[*token], 1, 1, &mut cache).unwrap();
+        close(
+            &actual.as_slice()[(step + 2) * 5..(step + 3) * 5],
+            cached.as_slice(),
+        );
+    }
+}
+
 #[test]
 fn generation_stream_stops_and_reports_context_overflow() {
     use phalanx::{

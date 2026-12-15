@@ -18,10 +18,11 @@
 use tracing::debug;
 
 use super::error::LayersError;
+use super::load_linear;
 use crate::errors::Result;
 use crate::model::ModelConfig;
 use crate::tensor::Tensor;
-use crate::weights::WeightSet;
+use crate::weights::{LinearWeight, WeightSet};
 
 /// GGUF suffix for gate projection (`w1`).
 pub const FFN_GATE_WEIGHT_SUFFIX: &str = ".ffn_gate.weight";
@@ -54,11 +55,11 @@ pub fn ffn_down_weight_name(layer: usize) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwiGlu {
     /// Gate projection `w1`, shape `[intermediate, hidden]`.
-    w_gate: Tensor,
+    w_gate: LinearWeight,
     /// Up projection `w3`, shape `[intermediate, hidden]`.
-    w_up: Tensor,
+    w_up: LinearWeight,
     /// Down projection `w2`, shape `[hidden, intermediate]`.
-    w_down: Tensor,
+    w_down: LinearWeight,
     hidden_size: usize,
     intermediate_size: usize,
 }
@@ -70,25 +71,25 @@ impl SwiGlu {
     ///
     /// Missing tensors, bad shapes, or config mismatch.
     pub fn from_weights(weights: &WeightSet, layer: usize, config: &ModelConfig) -> Result<Self> {
-        let gate = load_matrix(
+        let gate = load_linear(
             weights,
             &ffn_gate_weight_name(layer),
-            /*rows*/ config.feed_forward_length,
-            /*cols*/ config.embedding_length,
+            config.feed_forward_length as usize,
+            config.embedding_length as usize,
         )?;
-        let up = load_matrix(
+        let up = load_linear(
             weights,
             &ffn_up_weight_name(layer),
-            config.feed_forward_length,
-            config.embedding_length,
+            config.feed_forward_length as usize,
+            config.embedding_length as usize,
         )?;
-        let down = load_matrix(
+        let down = load_linear(
             weights,
             &ffn_down_weight_name(layer),
-            config.embedding_length,
-            config.feed_forward_length,
+            config.embedding_length as usize,
+            config.feed_forward_length as usize,
         )?;
-        Self::from_tensors(gate, up, down)
+        Self::from_linear(gate, up, down)
     }
 
     /// Build from already materialised Spec-shaped weights (validators / tests).
@@ -97,9 +98,17 @@ impl SwiGlu {
     ///
     /// Rank/dim mismatches between the three matrices.
     pub fn from_tensors(w_gate: Tensor, w_up: Tensor, w_down: Tensor) -> Result<Self> {
-        let g = w_gate.shape().as_slice();
-        let u = w_up.shape().as_slice();
-        let d = w_down.shape().as_slice();
+        Self::from_linear(
+            LinearWeight::Dense(w_gate),
+            LinearWeight::Dense(w_up),
+            LinearWeight::Dense(w_down),
+        )
+    }
+
+    fn from_linear(w_gate: LinearWeight, w_up: LinearWeight, w_down: LinearWeight) -> Result<Self> {
+        let g = w_gate.shape();
+        let u = w_up.shape();
+        let d = w_down.shape();
         if g.len() != 2 || u.len() != 2 || d.len() != 2 {
             return Err(LayersError::InvalidWeightShape {
                 name: "ffn_gate.weight".into(),
@@ -155,19 +164,35 @@ impl SwiGlu {
 
     /// Gate weight `w1` (`[I, D]`).
     #[must_use]
-    pub fn w_gate(&self) -> &Tensor {
-        &self.w_gate
+    pub const fn w_gate(&self) -> Option<&Tensor> {
+        self.w_gate.as_dense()
     }
 
     /// Up weight `w3` (`[I, D]`).
     #[must_use]
-    pub fn w_up(&self) -> &Tensor {
-        &self.w_up
+    pub const fn w_up(&self) -> Option<&Tensor> {
+        self.w_up.as_dense()
     }
 
     /// Down weight `w2` (`[D, I]`).
     #[must_use]
-    pub fn w_down(&self) -> &Tensor {
+    pub const fn w_down(&self) -> Option<&Tensor> {
+        self.w_down.as_dense()
+    }
+
+    /// Gate projection, dense or quantized.
+    #[must_use]
+    pub const fn w_gate_weight(&self) -> &LinearWeight {
+        &self.w_gate
+    }
+    /// Up projection, dense or quantized.
+    #[must_use]
+    pub const fn w_up_weight(&self) -> &LinearWeight {
+        &self.w_up
+    }
+    /// Down projection, dense or quantized.
+    #[must_use]
+    pub const fn w_down_weight(&self) -> &LinearWeight {
         &self.w_down
     }
 
@@ -203,10 +228,10 @@ impl SwiGlu {
         let rows: usize = shape[..shape.len() - 1].iter().product();
         let flat = input.reshape([rows, self.hidden_size])?;
 
-        let mut gate = flat.matmul_nt(&self.w_gate)?;
-        let up = flat.matmul_nt(&self.w_up)?;
+        let mut gate = self.w_gate.project(&flat)?;
+        let up = self.w_up.project(&flat)?;
         silu_mul_inplace(&mut gate, &up);
-        let out_flat = gate.matmul_nt(&self.w_down)?;
+        let out_flat = self.w_down.project(&gate)?;
 
         out_flat.into_shape(shape.to_vec())
     }
@@ -229,6 +254,7 @@ fn silu(x: &Tensor) -> Result<Tensor> {
     Tensor::from_vec(data, x.shape().clone())
 }
 
+#[cfg(test)]
 fn load_matrix(
     weights: &WeightSet,
     name: &str,
@@ -289,6 +315,7 @@ fn load_matrix(
     .into())
 }
 
+#[cfg(test)]
 fn squeeze_trailing_ones(dims: &[u64]) -> Vec<u64> {
     let mut out: Vec<u64> = dims.to_vec();
     while out.len() > 1 && out.last() == Some(&1) {
@@ -297,6 +324,7 @@ fn squeeze_trailing_ones(dims: &[u64]) -> Vec<u64> {
     out
 }
 
+#[cfg(test)]
 fn usize_dim(value: u64, name: &str) -> Result<usize> {
     usize::try_from(value).map_err(|_| {
         LayersError::InvalidWeightShape {

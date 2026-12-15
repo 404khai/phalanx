@@ -2,6 +2,9 @@
 
 use std::{ops::Range, sync::Arc};
 
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+
 use super::{
     QuantMeta, WeightStorage, WeightsError,
     dequant::{fp16, scale_min},
@@ -32,12 +35,63 @@ pub struct QuantizedMatrix {
 }
 
 /// A linear layer's dense or directly executable quantized weights.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LinearWeight {
     /// Row-major dense weights.
     Dense(Tensor),
     /// Row-major packed weights.
     Quantized(QuantizedMatrix),
+}
+
+impl PartialEq for QuantizedMatrix {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+            && self.cols == other.cols
+            && self.ggml_type == other.ggml_type
+            && self.bytes() == other.bytes()
+    }
+}
+
+impl LinearWeight {
+    /// Returns the dense tensor, if this weight is not quantized.
+    #[must_use]
+    pub const fn as_dense(&self) -> Option<&Tensor> {
+        match self {
+            Self::Dense(tensor) => Some(tensor),
+            Self::Quantized(_) => None,
+        }
+    }
+
+    pub(crate) fn shape(&self) -> Vec<usize> {
+        match self {
+            Self::Dense(tensor) => tensor.shape().as_slice().to_vec(),
+            Self::Quantized(matrix) => vec![matrix.rows(), matrix.cols()],
+        }
+    }
+
+    pub(crate) fn project(&self, x: &Tensor) -> Result<Tensor> {
+        let (n, k) = match self {
+            Self::Dense(weight) => (weight.shape().as_slice()[0], weight.shape().as_slice()[1]),
+            Self::Quantized(weight) => (weight.rows(), weight.cols()),
+        };
+        let dims = x.shape().as_slice();
+        if dims.last() != Some(&k) {
+            return Err(TensorError::ShapeMismatch {
+                expected: format!("last dimension {k}"),
+                got: format!("{dims:?}"),
+            }
+            .into());
+        }
+        let m = dims[..dims.len() - 1].iter().product();
+        let mut out = vec![0.0; m * n];
+        match self {
+            Self::Dense(weight) => {
+                Tensor::matmul_nt_into(x.as_slice(), weight.as_slice(), &mut out, m, k, n);
+            }
+            Self::Quantized(weight) => weight.matmul_into(x.as_slice(), m, &mut out)?,
+        }
+        Tensor::from_vec(out, crate::tensor::Shape::new([m, n])?)
+    }
 }
 
 impl QuantizedMatrix {
@@ -168,6 +222,14 @@ impl QuantizedMatrix {
                 got: format!("input {}, output {}", x.len(), out.len()),
             }
             .into());
+        }
+        #[cfg(feature = "parallel")]
+        if self.rows >= 64 && self.rows.saturating_mul(self.cols) >= 65_536 {
+            self.bytes()
+                .par_chunks_exact(self.row_bytes)
+                .zip(out.par_iter_mut())
+                .for_each(|(row, dst)| *dst = dot_row(self.ggml_type, row, x));
+            return Ok(());
         }
         for (row, dst) in self.bytes().chunks_exact(self.row_bytes).zip(out) {
             *dst = dot_row(self.ggml_type, row, x);
@@ -386,6 +448,25 @@ mod tests {
                 assert_eq!(t.as_slice()[32..36], [1.0, 3.0, 5.0, 7.0]);
             }
             LinearWeight::Quantized(_) => panic!("expected dense fallback"),
+        }
+    }
+
+    #[test]
+    fn large_row_dispatch_matches_serial_reference() {
+        let (rows, cols) = (128, 1024);
+        let mut data = vec![0_u8; rows * cols / 32 * 34];
+        for (i, block) in data.chunks_exact_mut(34).enumerate() {
+            block[..2].copy_from_slice(&half::f16::from_f32(0.0625).to_le_bytes());
+            for (j, byte) in block[2..].iter_mut().enumerate() {
+                *byte = u8::try_from((i + j) % 127).unwrap();
+            }
+        }
+        let matrix = QuantizedMatrix::new(rows, cols, GgmlType::Q8_0, data).unwrap();
+        let input: Vec<f32> = (0..cols).map(|i| (i % 17) as f32 / 17.0).collect();
+        let mut out = vec![0.0; rows];
+        matrix.matvec_into(&input, &mut out).unwrap();
+        for (row, actual) in matrix.bytes().chunks_exact(matrix.row_bytes()).zip(out) {
+            assert_eq!(actual, dot_row(GgmlType::Q8_0, row, &input));
         }
     }
 }
